@@ -1,0 +1,10 @@
+[package]
+name = "epidemic-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core pure-Rust epidemiological-economic modeling library (RK45, POLYMOD SEIR-V, NGM R0, Cori EpiEstim Rt, ERT Epi-Macro, optimal vaccine allocation)"
+
+[dependencies]
