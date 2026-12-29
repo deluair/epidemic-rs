@@ -26,6 +26,7 @@ Coupled epidemiological-economic workflows stall on two bottlenecks in empirical
 | --- | --- |
 | `crates/epidemic-core/` | Pure `std` library (`[dependencies]` empty, `#![deny(unsafe_code)]`, `missing_docs` warned): `ode`, `compartmental`, `ngm`, `epiestim`, `ert_macro`, `vaccine_opt`, `linalg`, `special`, `rng`, `io`, `error` |
 | `crates/epidemic-cli/` | Zero-external-dependency CLI binary (`epidemic`) depending only on `epidemic-core` |
+| `wrappers/` | Zero-extra-crate foreign-language wrappers calling the compiled `epidemic` binary from Python (`wrappers/python/epidemic_py.py`), R (`wrappers/r/epidemic.R`), and Stata (`wrappers/stata/epidemic.ado`) |
 | `docs/MATH_SPEC.md` | Full mathematical derivations, Butcher tableau, rational coefficients, adjoint ODE, and complexity table |
 | `docs/DATA_PROVENANCE.md` | Agency provenance, row counts, and anchor moments for real CDC NCHS USALEEP & CDC PLACES/ACS datasets |
 | `benchmarks/` | Cross-engine benchmark drivers (`bench_python.py`, `bench_r.R`, `bench_stata.do`, `compare_parity.py`, `generate_data.py`) and live-measured `results.json` |
@@ -231,6 +232,69 @@ fn main() -> Result<()> {
     );
     Ok(())
 }
+```
+
+### Python, R & Stata Wrappers (Zero Extra Crates)
+
+Researchers can call the compiled pure-Rust `epidemic` binary directly from Python, R, or Stata without installing PyO3, extendr, or Stata plugins. Each wrapper auto-discovers `target/release/epidemic` (or `$EPIDEMIC_BIN` / `$CARGO_TARGET_DIR/release/epidemic` / `PATH`), marshals in-memory arrays/tables to temporary CSVs, and parses the CLI's deterministic JSON back into native structures.
+
+#### Python (`wrappers/python/epidemic_py.py`)
+
+Uses only the Python standard library + NumPy, returning `np.ndarray` vectors and columnar `dict[str, np.ndarray]` trajectories:
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import numpy as np
+import epidemic_py as ep
+
+ngm = ep.ngm(r0=2.5)                                  # ngm["right_perron_eigenvector"] -> 16-elem np.ndarray
+cases = np.round(25.0 * np.exp(0.055 * np.arange(60)))
+est = ep.estimate(cases, threads=2)                   # EpiEstim Rt + Renewal QMLE + early growth rate
+ert = ep.ert(horizon=250)                             # ERT (2021) 250-week behavioral equilibrium
+vac = ep.vaccine_opt(objective="deaths", supply_frac=0.25)
+```
+
+Run the standalone example or doctests directly:
+
+```bash
+python3 wrappers/python/epidemic_py.py
+python3 wrappers/python/epidemic_py.py --doctest
+```
+
+#### R (`wrappers/r/epidemic.R`)
+
+Marshals R vectors, `data.frame`s, and contact matrices via `data.table::fwrite()` (with automatic `utils::write.csv()` fallback) and returns tidy R lists and `data.frame`s (zero required external R packages; uses `jsonlite` if installed, otherwise an included base-R RFC 8259 parser):
+
+```r
+source("wrappers/r/epidemic.R")
+
+ngm <- epidemic_ngm(r0 = 2.5)
+ngm$eigenvector_df                                    # tidy data.frame(age_index, weight)
+
+cases <- round(25 * exp(0.055 * 0:59))
+est <- epidemic_estimate(data = cases, threads = 2L)
+ert <- epidemic_ert(horizon = 250L)
+as.data.frame(ert)                                    # tidy data.frame(section, metric, value)
+```
+
+#### Stata (`wrappers/stata/epidemic.ado`)
+
+Exports active dataset variables to a temporary CSV, calls `epidemic` via `shell`, parses JSON in built-in Mata (zero SSC packages), and stores double-precision scalars and vectors in both `e()` and `r()`:
+
+```stata
+adopath + "wrappers/stata"
+
+* Daily incidence variable in memory -> EpiEstim Rt + Renewal QMLE
+epidemic cases, subcommand(estimate) threads(2)
+display e(epi_last_rt_mean) " | " e(qmle_r_hat) " | " r(epi_last_rt_mean)
+
+* Parameter-only ERT (2021) equilibrium and NGM Perron eigenvector
+epidemic, subcommand(ert) horizon(250) tax(0.20)
+display e(peak_infected) " | " e(trough_consumption_pct) " | " e(max_euler_residual)
+
+epidemic, subcommand(ngm) r0(2.5)
+matrix list e(right_perron_eigenvector)
 ```
 
 ---
