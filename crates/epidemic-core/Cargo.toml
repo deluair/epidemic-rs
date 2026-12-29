@@ -7,4 +7,8 @@ authors.workspace = true
 repository.workspace = true
 description = "Core pure-Rust epidemiological-economic modeling library (RK45, POLYMOD SEIR-V, NGM R0, Cori EpiEstim Rt, ERT Epi-Macro, optimal vaccine allocation)"
 
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
+
 [dependencies]
