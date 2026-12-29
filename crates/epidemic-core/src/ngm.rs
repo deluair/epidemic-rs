@@ -536,9 +536,9 @@ pub fn estimate_ngm_r0_uncertainty_parallel(
             s_start += len;
 
             handles.push(scope.spawn(move || -> Result<()> {
-                let mut gamma_buf = vec![0.0_f64; n];
+                let mut inv_col = vec![0.0_f64; n];
                 let mut k_buf = vec![0.0_f64; n * n];
-                let mut hess_work = vec![0.0_f64; n];
+                let mut hess_work = vec![0.0_f64; 2 * n];
                 for (offset, out_rho) in slot.iter_mut().enumerate() {
                     let mut rng =
                         crate::rng::Xoshiro256PlusPlus::from_stream(seed, (ss + offset) as u64);
@@ -547,21 +547,27 @@ pub fn estimate_ngm_r0_uncertainty_parallel(
                     } else {
                         params.transmissibility
                     };
-                    gamma_buf.copy_from_slice(&params.gamma);
-                    if gamma_rel_sd > 0.0 {
-                        for g in &mut gamma_buf {
-                            *g *= rng.log_normal(mu_g, gamma_rel_sd)?;
-                        }
+                    for b in 0..n {
+                        let g_b = if gamma_rel_sd > 0.0 {
+                            params.gamma[b] * rng.log_normal(mu_g, gamma_rel_sd)?
+                        } else {
+                            params.gamma[b]
+                        };
+                        inv_col[b] = 1.0 / (params.population[b] * g_b);
                     }
                     for a in 0..n {
                         let pref_a = params.population[a] * q_draw * params.susceptibility[a];
-                        for b in 0..n {
-                            let cab = if contact_entry_rel_sd > 0.0 {
-                                base_c[a * n + b] * rng.log_normal(mu_c, contact_entry_rel_sd)?
-                            } else {
-                                base_c[a * n + b]
-                            };
-                            k_buf[a * n + b] = pref_a * cab / (params.population[b] * gamma_buf[b]);
+                        let k_row = &mut k_buf[a * n..(a + 1) * n];
+                        let c_row = &base_c[a * n..(a + 1) * n];
+                        if contact_entry_rel_sd > 0.0 {
+                            for b in 0..n {
+                                let cab = c_row[b] * rng.log_normal(mu_c, contact_entry_rel_sd)?;
+                                k_row[b] = pref_a * cab * inv_col[b];
+                            }
+                        } else {
+                            for b in 0..n {
+                                k_row[b] = pref_a * c_row[b] * inv_col[b];
+                            }
                         }
                     }
                     *out_rho =

@@ -1896,16 +1896,7 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
     };
 
     let t_eval: Vec<f64> = (0..=days).map(|d| d as f64).collect();
-    let unc = UncertaintySpec {
-        num_trajectories: trajectories,
-        seed: get_u64(flags, "seed", 2026)?,
-        num_threads: threads_used,
-        transmissibility_log_sd: 0.10,
-        sigma_log_sd: 0.05,
-        gamma_log_sd: 0.05,
-        ifr_log_sd: 0.10,
-        ve_s_sd: 0.05,
-    };
+    let seed = get_u64(flags, "seed", 2026)?;
     let ode_cfg = Rk45Config::default();
     let epi_cfg = EpiEstimConfig::default();
     let ert_params = ErtParams::ert_2021_baseline(ert_horizon);
@@ -1931,7 +1922,17 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
         ert_euler_res: f64,
     }
 
-    let run_once = || -> Result<BenchRunResult> {
+    let run_once = |n_threads: usize| -> Result<BenchRunResult> {
+        let unc = UncertaintySpec {
+            num_trajectories: trajectories,
+            seed,
+            num_threads: n_threads,
+            transmissibility_log_sd: 0.10,
+            sigma_log_sd: 0.05,
+            gamma_log_sd: 0.05,
+            ifr_log_sd: 0.10,
+            ve_s_sd: 0.05,
+        };
         let t_all = Instant::now();
 
         let t0 = Instant::now();
@@ -1940,7 +1941,7 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
         let seirv_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
         let t1 = Instant::now();
-        let rt = estimate_rt_parallel(&cases_500, &epi_cfg, threads_used)?;
+        let rt = estimate_rt_parallel(&cases_500, &epi_cfg, n_threads)?;
         let epiestim_ms = t1.elapsed().as_secs_f64() * 1_000.0;
 
         let t2 = Instant::now();
@@ -1971,8 +1972,8 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
         })
     };
 
-    // 1 cold run followed by `runs` warm runs.
-    let cold = run_once()?;
+    // 1 cold run followed by `runs` warm runs at `threads_used`.
+    let cold = run_once(threads_used)?;
     let mut warm_totals = Vec::with_capacity(runs);
     let mut warm_seirv = Vec::with_capacity(runs);
     let mut warm_epi = Vec::with_capacity(runs);
@@ -1984,7 +1985,7 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
     let cold_ert_ms = last_res.ert_ms;
 
     for _ in 0..runs {
-        let r = run_once()?;
+        let r = run_once(threads_used)?;
         warm_totals.push(r.total_ms);
         warm_seirv.push(r.seirv_ms);
         warm_epi.push(r.epiestim_ms);
@@ -2000,6 +2001,19 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
     let med_ert = median_ms(&warm_ert)?;
     let traj_per_sec = if med_seirv > 0.0 {
         (trajectories as f64) / (med_seirv / 1_000.0)
+    } else {
+        0.0
+    };
+
+    // Measure 1 vs N thread scaling on the exact same workload (skip duplicate pass when N == 1).
+    let (threads_1_ms, threads_1_seirv_ms) = if threads_used == 1 {
+        (med_total, med_seirv)
+    } else {
+        let single = run_once(1)?;
+        (single.total_ms, single.seirv_ms)
+    };
+    let scaling_speedup = if med_total > 0.0 {
+        threads_1_ms / med_total
     } else {
         0.0
     };
@@ -2043,8 +2057,30 @@ fn cmd_bench(flags: &HashMap<String, String>) -> Result<()> {
         ),
         ("cold_ms".to_string(), JsonValue::Number(cold_ms)),
         ("median_ms".to_string(), JsonValue::Number(med_total)),
+        ("scale_ms_median".to_string(), JsonValue::Number(med_total)),
         ("min_ms".to_string(), JsonValue::Number(min_total)),
         ("max_ms".to_string(), JsonValue::Number(max_total)),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("threads_1".to_string(), JsonValue::Number(1.0)),
+                (
+                    "threads_n".to_string(),
+                    JsonValue::Number(threads_used as f64),
+                ),
+                ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                ("threads_n_ms".to_string(), JsonValue::Number(med_total)),
+                (
+                    "threads_1_seirv_ms".to_string(),
+                    JsonValue::Number(threads_1_seirv_ms),
+                ),
+                (
+                    "threads_n_seirv_ms".to_string(),
+                    JsonValue::Number(med_seirv),
+                ),
+                ("speedup_x".to_string(), JsonValue::Number(scaling_speedup)),
+            ]),
+        ),
         (
             "warm_runs_ms".to_string(),
             JsonValue::Array(warm_totals.into_iter().map(JsonValue::Number).collect()),

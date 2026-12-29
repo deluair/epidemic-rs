@@ -291,6 +291,80 @@ fn compute_dense_q_coeffs(dim: usize, stages: [&[f64]; 7], q_coeffs: &mut [f64])
     }
 }
 
+/// Evaluates Shampine quartic polynomial directly at a single `theta = (t - t_start) / h` from
+/// stages `k1, k3..k7` by computing the 6 scalar basis weights once (3.5x fewer FLOPs than
+/// materializing the full `dim * 4` coefficient matrix when only 1 `t_eval` falls in a step).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_dense_single_theta(
+    h: f64,
+    theta: f64,
+    y_start: &[f64],
+    k0: &[f64],
+    k2: &[f64],
+    k3: &[f64],
+    k4: &[f64],
+    k5: &[f64],
+    k6: &[f64],
+    out: &mut [f64],
+) {
+    let ht = h * theta;
+    let w0 = ht
+        * (((DP5_DENSE_P[0][3] * theta + DP5_DENSE_P[0][2]) * theta + DP5_DENSE_P[0][1]) * theta
+            + DP5_DENSE_P[0][0]);
+    let w2 = ht
+        * (((DP5_DENSE_P[2][3] * theta + DP5_DENSE_P[2][2]) * theta + DP5_DENSE_P[2][1]) * theta);
+    let w3 = ht
+        * (((DP5_DENSE_P[3][3] * theta + DP5_DENSE_P[3][2]) * theta + DP5_DENSE_P[3][1]) * theta);
+    let w4 = ht
+        * (((DP5_DENSE_P[4][3] * theta + DP5_DENSE_P[4][2]) * theta + DP5_DENSE_P[4][1]) * theta);
+    let w5 = ht
+        * (((DP5_DENSE_P[5][3] * theta + DP5_DENSE_P[5][2]) * theta + DP5_DENSE_P[5][1]) * theta);
+    let w6 = ht
+        * (((DP5_DENSE_P[6][3] * theta + DP5_DENSE_P[6][2]) * theta + DP5_DENSE_P[6][1]) * theta);
+
+    let dim = out.len();
+    let (yc, yr) = y_start[..dim].as_chunks::<4>();
+    let (k0c, k0r) = k0[..dim].as_chunks::<4>();
+    let (k2c, k2r) = k2[..dim].as_chunks::<4>();
+    let (k3c, k3r) = k3[..dim].as_chunks::<4>();
+    let (k4c, k4r) = k4[..dim].as_chunks::<4>();
+    let (k5c, k5r) = k5[..dim].as_chunks::<4>();
+    let (k6c, k6r) = k6[..dim].as_chunks::<4>();
+    let (oc, or) = out.as_chunks_mut::<4>();
+    for (((((((y4, s0), s2), s3), s4), s5), s6), o4) in yc
+        .iter()
+        .zip(k0c.iter())
+        .zip(k2c.iter())
+        .zip(k3c.iter())
+        .zip(k4c.iter())
+        .zip(k5c.iter())
+        .zip(k6c.iter())
+        .zip(oc.iter_mut())
+    {
+        o4[0] =
+            y4[0] + (w0 * s0[0] + w2 * s2[0] + w3 * s3[0] + w4 * s4[0] + w5 * s5[0] + w6 * s6[0]);
+        o4[1] =
+            y4[1] + (w0 * s0[1] + w2 * s2[1] + w3 * s3[1] + w4 * s4[1] + w5 * s5[1] + w6 * s6[1]);
+        o4[2] =
+            y4[2] + (w0 * s0[2] + w2 * s2[2] + w3 * s3[2] + w4 * s4[2] + w5 * s5[2] + w6 * s6[2]);
+        o4[3] =
+            y4[3] + (w0 * s0[3] + w2 * s2[3] + w3 * s3[3] + w4 * s4[3] + w5 * s5[3] + w6 * s6[3]);
+    }
+    for (((((((&yj, &s0), &s2), &s3), &s4), &s5), &s6), oj) in yr
+        .iter()
+        .zip(k0r.iter())
+        .zip(k2r.iter())
+        .zip(k3r.iter())
+        .zip(k4r.iter())
+        .zip(k5r.iter())
+        .zip(k6r.iter())
+        .zip(or.iter_mut())
+    {
+        *oj = yj + (w0 * s0 + w2 * s2 + w3 * s3 + w4 * s4 + w5 * s5 + w6 * s6);
+    }
+}
+
 /// Evaluates Shampine quartic polynomial at normalized coordinate `theta = (t - t_start) / h` into `out`.
 #[inline]
 fn eval_dense_q_coeffs(h: f64, theta: f64, y_start: &[f64], q_coeffs: &[f64], out: &mut [f64]) {
@@ -403,6 +477,109 @@ impl DenseTrajectory {
     }
 }
 
+/// Reusable flat piecewise-quartic dense trajectory workspace enabling zero-allocation
+/// forward-adjoint ODE sweeps across iterative optimization loops.
+#[derive(Debug, Clone, Default)]
+pub struct FlatDenseTrajectory {
+    dim: usize,
+    t_starts: Vec<f64>,
+    t_ends: Vec<f64>,
+    hs: Vec<f64>,
+    y_starts_flat: Vec<f64>,
+    q_coeffs_flat: Vec<f64>,
+}
+
+impl FlatDenseTrajectory {
+    /// Creates an empty reusable dense trajectory with initial segment capacity.
+    pub fn with_capacity(dim: usize, segment_capacity: usize) -> Self {
+        Self {
+            dim,
+            t_starts: Vec::with_capacity(segment_capacity),
+            t_ends: Vec::with_capacity(segment_capacity),
+            hs: Vec::with_capacity(segment_capacity),
+            y_starts_flat: Vec::with_capacity(segment_capacity * dim),
+            q_coeffs_flat: Vec::with_capacity(segment_capacity * dim * 4),
+        }
+    }
+
+    /// Clears all recorded segments while retaining heap capacity for reuse.
+    pub fn clear(&mut self, dim: usize) {
+        self.dim = dim;
+        self.t_starts.clear();
+        self.t_ends.clear();
+        self.hs.clear();
+        self.y_starts_flat.clear();
+        self.q_coeffs_flat.clear();
+    }
+
+    /// Appends a single accepted RK45 step segment into flat contiguous storage.
+    #[inline]
+    fn push_segment(
+        &mut self,
+        t_start: f64,
+        t_end: f64,
+        h: f64,
+        y_start: &[f64],
+        stages: [&[f64]; 7],
+    ) {
+        let dim = self.dim;
+        self.t_starts.push(t_start);
+        self.t_ends.push(t_end);
+        self.hs.push(h);
+        self.y_starts_flat.extend_from_slice(&y_start[..dim]);
+        let q_off = self.q_coeffs_flat.len();
+        self.q_coeffs_flat.resize(q_off + dim * 4, 0.0);
+        compute_dense_q_coeffs(dim, stages, &mut self.q_coeffs_flat[q_off..q_off + dim * 4]);
+    }
+
+    /// Evaluates the interpolated state $y(t)$ into `out` in $O(\log N_{\mathrm{steps}})$ without allocating.
+    pub fn eval_into(&self, t: f64, out: &mut [f64]) -> Result<()> {
+        if !t.is_finite() {
+            return Err(EpidemicError::NonFiniteValue {
+                context: "ode::FlatDenseTrajectory::eval_into",
+            });
+        }
+        let n_seg = self.t_starts.len();
+        if n_seg == 0 {
+            return Err(EpidemicError::InvalidTimeSpan { t0: t, t1: t });
+        }
+        let dim = self.dim;
+        if out.len() != dim {
+            return Err(EpidemicError::DimensionMismatch {
+                expected: format!("len == {dim}"),
+                actual: format!("len == {}", out.len()),
+            });
+        }
+        let first_t = self.t_starts[0];
+        let last_t = self.t_ends[n_seg - 1];
+        let forward = self.hs[0] >= 0.0;
+        let t_min = first_t.min(last_t);
+        let t_max = first_t.max(last_t);
+        let span = (t_max - t_min).max(1.0);
+        let tol = 1e-11 * span;
+        if t < t_min - tol || t > t_max + tol {
+            return Err(EpidemicError::InvalidTimeSpan {
+                t0: first_t,
+                t1: last_t,
+            });
+        }
+        let t_clamped = t.clamp(t_min, t_max);
+        let idx = if forward {
+            let pos = self.t_ends.partition_point(|&te| te < t_clamped);
+            pos.min(n_seg - 1)
+        } else {
+            let pos = self.t_ends.partition_point(|&te| te > t_clamped);
+            pos.min(n_seg - 1)
+        };
+        let h = self.hs[idx];
+        let theta = (t_clamped - self.t_starts[idx]) / h;
+        let y_start = &self.y_starts_flat[idx * dim..(idx + 1) * dim];
+        let q_coeffs = &self.q_coeffs_flat[idx * dim * 4..(idx + 1) * dim * 4];
+        eval_dense_q_coeffs(h, theta, y_start, q_coeffs, out);
+        Ok(())
+    }
+}
+
 /// Diagnostic counters reported alongside an ODE integration result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OdeDiagnostics {
@@ -434,6 +611,7 @@ pub struct Rk45Workspace {
     y: Vec<f64>,
     y_tmp: Vec<f64>,
     y_new: Vec<f64>,
+    eval_buf: Vec<f64>,
     k1: Vec<f64>,
     k2: Vec<f64>,
     k3: Vec<f64>,
@@ -459,6 +637,7 @@ impl Rk45Workspace {
             self.y.resize(dim, 0.0);
             self.y_tmp.resize(dim, 0.0);
             self.y_new.resize(dim, 0.0);
+            self.eval_buf.resize(dim, 0.0);
             self.k1.resize(dim, 0.0);
             self.k2.resize(dim, 0.0);
             self.k3.resize(dim, 0.0);
@@ -615,24 +794,29 @@ fn rk45_stage2(dim: usize, h: f64, y: &[f64], k1: &[f64], out: &mut [f64]) {
 
 #[inline(always)]
 fn rk45_stage3(dim: usize, h: f64, y: &[f64], k1: &[f64], k2: &[f64], out: &mut [f64]) {
+    let a1 = h * DP5_A31;
+    let a2 = h * DP5_A32;
     let (yc, yr) = y[..dim].as_chunks::<4>();
     let (k1c, k1r) = k1[..dim].as_chunks::<4>();
     let (k2c, k2r) = k2[..dim].as_chunks::<4>();
     let (oc, or) = out[..dim].as_chunks_mut::<4>();
     for (((y4, k14), k24), o4) in yc.iter().zip(k1c.iter()).zip(k2c.iter()).zip(oc.iter_mut()) {
-        o4[0] = y4[0] + h * (DP5_A31 * k14[0] + DP5_A32 * k24[0]);
-        o4[1] = y4[1] + h * (DP5_A31 * k14[1] + DP5_A32 * k24[1]);
-        o4[2] = y4[2] + h * (DP5_A31 * k14[2] + DP5_A32 * k24[2]);
-        o4[3] = y4[3] + h * (DP5_A31 * k14[3] + DP5_A32 * k24[3]);
+        o4[0] = y4[0] + (a1 * k14[0] + a2 * k24[0]);
+        o4[1] = y4[1] + (a1 * k14[1] + a2 * k24[1]);
+        o4[2] = y4[2] + (a1 * k14[2] + a2 * k24[2]);
+        o4[3] = y4[3] + (a1 * k14[3] + a2 * k24[3]);
     }
     for (((&yj, &k1j), &k2j), oj) in yr.iter().zip(k1r.iter()).zip(k2r.iter()).zip(or.iter_mut()) {
-        *oj = yj + h * (DP5_A31 * k1j + DP5_A32 * k2j);
+        *oj = yj + (a1 * k1j + a2 * k2j);
     }
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn rk45_stage4(dim: usize, h: f64, y: &[f64], k1: &[f64], k2: &[f64], k3: &[f64], out: &mut [f64]) {
+    let a1 = h * DP5_A41;
+    let a2 = h * DP5_A42;
+    let a3 = h * DP5_A43;
     let (yc, yr) = y[..dim].as_chunks::<4>();
     let (k1c, k1r) = k1[..dim].as_chunks::<4>();
     let (k2c, k2r) = k2[..dim].as_chunks::<4>();
@@ -645,10 +829,10 @@ fn rk45_stage4(dim: usize, h: f64, y: &[f64], k1: &[f64], k2: &[f64], k3: &[f64]
         .zip(k3c.iter())
         .zip(oc.iter_mut())
     {
-        o4[0] = y4[0] + h * (DP5_A41 * k14[0] + DP5_A42 * k24[0] + DP5_A43 * k34[0]);
-        o4[1] = y4[1] + h * (DP5_A41 * k14[1] + DP5_A42 * k24[1] + DP5_A43 * k34[1]);
-        o4[2] = y4[2] + h * (DP5_A41 * k14[2] + DP5_A42 * k24[2] + DP5_A43 * k34[2]);
-        o4[3] = y4[3] + h * (DP5_A41 * k14[3] + DP5_A42 * k24[3] + DP5_A43 * k34[3]);
+        o4[0] = y4[0] + (a1 * k14[0] + a2 * k24[0] + a3 * k34[0]);
+        o4[1] = y4[1] + (a1 * k14[1] + a2 * k24[1] + a3 * k34[1]);
+        o4[2] = y4[2] + (a1 * k14[2] + a2 * k24[2] + a3 * k34[2]);
+        o4[3] = y4[3] + (a1 * k14[3] + a2 * k24[3] + a3 * k34[3]);
     }
     for ((((&yj, &k1j), &k2j), &k3j), oj) in yr
         .iter()
@@ -657,7 +841,7 @@ fn rk45_stage4(dim: usize, h: f64, y: &[f64], k1: &[f64], k2: &[f64], k3: &[f64]
         .zip(k3r.iter())
         .zip(or.iter_mut())
     {
-        *oj = yj + h * (DP5_A41 * k1j + DP5_A42 * k2j + DP5_A43 * k3j);
+        *oj = yj + (a1 * k1j + a2 * k2j + a3 * k3j);
     }
 }
 
@@ -673,6 +857,10 @@ fn rk45_stage5(
     k4: &[f64],
     out: &mut [f64],
 ) {
+    let a1 = h * DP5_A51;
+    let a2 = h * DP5_A52;
+    let a3 = h * DP5_A53;
+    let a4 = h * DP5_A54;
     let (yc, yr) = y[..dim].as_chunks::<4>();
     let (k1c, k1r) = k1[..dim].as_chunks::<4>();
     let (k2c, k2r) = k2[..dim].as_chunks::<4>();
@@ -687,14 +875,10 @@ fn rk45_stage5(
         .zip(k4c.iter())
         .zip(oc.iter_mut())
     {
-        o4[0] =
-            y4[0] + h * (DP5_A51 * k14[0] + DP5_A52 * k24[0] + DP5_A53 * k34[0] + DP5_A54 * k44[0]);
-        o4[1] =
-            y4[1] + h * (DP5_A51 * k14[1] + DP5_A52 * k24[1] + DP5_A53 * k34[1] + DP5_A54 * k44[1]);
-        o4[2] =
-            y4[2] + h * (DP5_A51 * k14[2] + DP5_A52 * k24[2] + DP5_A53 * k34[2] + DP5_A54 * k44[2]);
-        o4[3] =
-            y4[3] + h * (DP5_A51 * k14[3] + DP5_A52 * k24[3] + DP5_A53 * k34[3] + DP5_A54 * k44[3]);
+        o4[0] = y4[0] + (a1 * k14[0] + a2 * k24[0] + a3 * k34[0] + a4 * k44[0]);
+        o4[1] = y4[1] + (a1 * k14[1] + a2 * k24[1] + a3 * k34[1] + a4 * k44[1]);
+        o4[2] = y4[2] + (a1 * k14[2] + a2 * k24[2] + a3 * k34[2] + a4 * k44[2]);
+        o4[3] = y4[3] + (a1 * k14[3] + a2 * k24[3] + a3 * k34[3] + a4 * k44[3]);
     }
     for (((((&yj, &k1j), &k2j), &k3j), &k4j), oj) in yr
         .iter()
@@ -704,7 +888,7 @@ fn rk45_stage5(
         .zip(k4r.iter())
         .zip(or.iter_mut())
     {
-        *oj = yj + h * (DP5_A51 * k1j + DP5_A52 * k2j + DP5_A53 * k3j + DP5_A54 * k4j);
+        *oj = yj + (a1 * k1j + a2 * k2j + a3 * k3j + a4 * k4j);
     }
 }
 
@@ -721,6 +905,11 @@ fn rk45_stage6(
     k5: &[f64],
     out: &mut [f64],
 ) {
+    let a1 = h * DP5_A61;
+    let a2 = h * DP5_A62;
+    let a3 = h * DP5_A63;
+    let a4 = h * DP5_A64;
+    let a5 = h * DP5_A65;
     let (yc, yr) = y[..dim].as_chunks::<4>();
     let (k1c, k1r) = k1[..dim].as_chunks::<4>();
     let (k2c, k2r) = k2[..dim].as_chunks::<4>();
@@ -737,30 +926,10 @@ fn rk45_stage6(
         .zip(k5c.iter())
         .zip(oc.iter_mut())
     {
-        o4[0] = y4[0]
-            + h * (DP5_A61 * k14[0]
-                + DP5_A62 * k24[0]
-                + DP5_A63 * k34[0]
-                + DP5_A64 * k44[0]
-                + DP5_A65 * k54[0]);
-        o4[1] = y4[1]
-            + h * (DP5_A61 * k14[1]
-                + DP5_A62 * k24[1]
-                + DP5_A63 * k34[1]
-                + DP5_A64 * k44[1]
-                + DP5_A65 * k54[1]);
-        o4[2] = y4[2]
-            + h * (DP5_A61 * k14[2]
-                + DP5_A62 * k24[2]
-                + DP5_A63 * k34[2]
-                + DP5_A64 * k44[2]
-                + DP5_A65 * k54[2]);
-        o4[3] = y4[3]
-            + h * (DP5_A61 * k14[3]
-                + DP5_A62 * k24[3]
-                + DP5_A63 * k34[3]
-                + DP5_A64 * k44[3]
-                + DP5_A65 * k54[3]);
+        o4[0] = y4[0] + (a1 * k14[0] + a2 * k24[0] + a3 * k34[0] + a4 * k44[0] + a5 * k54[0]);
+        o4[1] = y4[1] + (a1 * k14[1] + a2 * k24[1] + a3 * k34[1] + a4 * k44[1] + a5 * k54[1]);
+        o4[2] = y4[2] + (a1 * k14[2] + a2 * k24[2] + a3 * k34[2] + a4 * k44[2] + a5 * k54[2]);
+        o4[3] = y4[3] + (a1 * k14[3] + a2 * k24[3] + a3 * k34[3] + a4 * k44[3] + a5 * k54[3]);
     }
     for ((((((&yj, &k1j), &k2j), &k3j), &k4j), &k5j), oj) in yr
         .iter()
@@ -771,8 +940,7 @@ fn rk45_stage6(
         .zip(k5r.iter())
         .zip(or.iter_mut())
     {
-        *oj = yj
-            + h * (DP5_A61 * k1j + DP5_A62 * k2j + DP5_A63 * k3j + DP5_A64 * k4j + DP5_A65 * k5j);
+        *oj = yj + (a1 * k1j + a2 * k2j + a3 * k3j + a4 * k4j + a5 * k5j);
     }
 }
 
@@ -789,6 +957,11 @@ fn rk45_propagate_5th(
     k6: &[f64],
     y_new: &mut [f64],
 ) {
+    let b0 = h * DP5_B[0];
+    let b2 = h * DP5_B[2];
+    let b3 = h * DP5_B[3];
+    let b4 = h * DP5_B[4];
+    let b5 = h * DP5_B[5];
     let (yc, yr) = y[..dim].as_chunks::<4>();
     let (k1c, k1r) = k1[..dim].as_chunks::<4>();
     let (k3c, k3r) = k3[..dim].as_chunks::<4>();
@@ -805,30 +978,10 @@ fn rk45_propagate_5th(
         .zip(k6c.iter())
         .zip(oc.iter_mut())
     {
-        o4[0] = y4[0]
-            + h * (DP5_B[0] * k14[0]
-                + DP5_B[2] * k34[0]
-                + DP5_B[3] * k44[0]
-                + DP5_B[4] * k54[0]
-                + DP5_B[5] * k64[0]);
-        o4[1] = y4[1]
-            + h * (DP5_B[0] * k14[1]
-                + DP5_B[2] * k34[1]
-                + DP5_B[3] * k44[1]
-                + DP5_B[4] * k54[1]
-                + DP5_B[5] * k64[1]);
-        o4[2] = y4[2]
-            + h * (DP5_B[0] * k14[2]
-                + DP5_B[2] * k34[2]
-                + DP5_B[3] * k44[2]
-                + DP5_B[4] * k54[2]
-                + DP5_B[5] * k64[2]);
-        o4[3] = y4[3]
-            + h * (DP5_B[0] * k14[3]
-                + DP5_B[2] * k34[3]
-                + DP5_B[3] * k44[3]
-                + DP5_B[4] * k54[3]
-                + DP5_B[5] * k64[3]);
+        o4[0] = y4[0] + (b0 * k14[0] + b2 * k34[0] + b3 * k44[0] + b4 * k54[0] + b5 * k64[0]);
+        o4[1] = y4[1] + (b0 * k14[1] + b2 * k34[1] + b3 * k44[1] + b4 * k54[1] + b5 * k64[1]);
+        o4[2] = y4[2] + (b0 * k14[2] + b2 * k34[2] + b3 * k44[2] + b4 * k54[2] + b5 * k64[2]);
+        o4[3] = y4[3] + (b0 * k14[3] + b2 * k34[3] + b3 * k44[3] + b4 * k54[3] + b5 * k64[3]);
     }
     for ((((((&yj, &k1j), &k3j), &k4j), &k5j), &k6j), oj) in yr
         .iter()
@@ -839,12 +992,7 @@ fn rk45_propagate_5th(
         .zip(k6r.iter())
         .zip(or.iter_mut())
     {
-        *oj = yj
-            + h * (DP5_B[0] * k1j
-                + DP5_B[2] * k3j
-                + DP5_B[3] * k4j
-                + DP5_B[4] * k5j
-                + DP5_B[5] * k6j);
+        *oj = yj + (b0 * k1j + b2 * k3j + b3 * k4j + b4 * k5j + b5 * k6j);
     }
 }
 
@@ -865,18 +1013,19 @@ fn compute_scaled_rms_error(
     k7: &[f64],
 ) -> f64 {
     let inv_dim = 1.0 / (dim as f64);
+    let ew0 = h * DP5_E[0];
+    let ew2 = h * DP5_E[2];
+    let ew3 = h * DP5_E[3];
+    let ew4 = h * DP5_E[4];
+    let ew5 = h * DP5_E[5];
+    let ew6 = h * DP5_E[6];
     if let Some(ref atol_vec) = config.atol_vec {
         let rtol = config.rtol;
         let mut err_sq = 0.0_f64;
         for j in 0..dim {
             let scale = atol_vec[j] + rtol * y[j].abs().max(y_new[j].abs());
-            let err_j = h
-                * (DP5_E[0] * k1[j]
-                    + DP5_E[2] * k3[j]
-                    + DP5_E[3] * k4[j]
-                    + DP5_E[4] * k5[j]
-                    + DP5_E[5] * k6[j]
-                    + DP5_E[6] * k7[j]);
+            let err_j =
+                ew0 * k1[j] + ew2 * k3[j] + ew3 * k4[j] + ew4 * k5[j] + ew5 * k6[j] + ew6 * k7[j];
             let ratio = err_j / scale;
             err_sq += ratio * ratio;
         }
@@ -912,37 +1061,33 @@ fn compute_scaled_rms_error(
         let sc2 = atol + rtol * y4[2].abs().max(yn4[2].abs());
         let sc3 = atol + rtol * y4[3].abs().max(yn4[3].abs());
 
-        let r0 = (h
-            * (DP5_E[0] * k14[0]
-                + DP5_E[2] * k34[0]
-                + DP5_E[3] * k44[0]
-                + DP5_E[4] * k54[0]
-                + DP5_E[5] * k64[0]
-                + DP5_E[6] * k74[0]))
+        let r0 = (ew0 * k14[0]
+            + ew2 * k34[0]
+            + ew3 * k44[0]
+            + ew4 * k54[0]
+            + ew5 * k64[0]
+            + ew6 * k74[0])
             / sc0;
-        let r1 = (h
-            * (DP5_E[0] * k14[1]
-                + DP5_E[2] * k34[1]
-                + DP5_E[3] * k44[1]
-                + DP5_E[4] * k54[1]
-                + DP5_E[5] * k64[1]
-                + DP5_E[6] * k74[1]))
+        let r1 = (ew0 * k14[1]
+            + ew2 * k34[1]
+            + ew3 * k44[1]
+            + ew4 * k54[1]
+            + ew5 * k64[1]
+            + ew6 * k74[1])
             / sc1;
-        let r2 = (h
-            * (DP5_E[0] * k14[2]
-                + DP5_E[2] * k34[2]
-                + DP5_E[3] * k44[2]
-                + DP5_E[4] * k54[2]
-                + DP5_E[5] * k64[2]
-                + DP5_E[6] * k74[2]))
+        let r2 = (ew0 * k14[2]
+            + ew2 * k34[2]
+            + ew3 * k44[2]
+            + ew4 * k54[2]
+            + ew5 * k64[2]
+            + ew6 * k74[2])
             / sc2;
-        let r3 = (h
-            * (DP5_E[0] * k14[3]
-                + DP5_E[2] * k34[3]
-                + DP5_E[3] * k44[3]
-                + DP5_E[4] * k54[3]
-                + DP5_E[5] * k64[3]
-                + DP5_E[6] * k74[3]))
+        let r3 = (ew0 * k14[3]
+            + ew2 * k34[3]
+            + ew3 * k44[3]
+            + ew4 * k54[3]
+            + ew5 * k64[3]
+            + ew6 * k74[3])
             / sc3;
 
         e0 += r0 * r0;
@@ -962,43 +1107,30 @@ fn compute_scaled_rms_error(
         .zip(k7r.iter())
     {
         let scale = atol + rtol * yj.abs().max(ynj.abs());
-        let err_j = h
-            * (DP5_E[0] * k1j
-                + DP5_E[2] * k3j
-                + DP5_E[3] * k4j
-                + DP5_E[4] * k5j
-                + DP5_E[5] * k6j
-                + DP5_E[6] * k7j);
+        let err_j = ew0 * k1j + ew2 * k3j + ew3 * k4j + ew4 * k5j + ew5 * k6j + ew6 * k7j;
         let ratio = err_j / scale;
         err_sq += ratio * ratio;
     }
     (err_sq * inv_dim).sqrt()
 }
 
-/// Integrates `system` over `t_span` and writes evaluated states at `t_eval` into a contiguous
-/// flat buffer `out_y_flat` (`t_eval.len() * system.dim()`) using reusable `workspace` with
-/// zero heap allocations inside the integration loop.
-pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
+/// Integrates `system` from `t_span.0` to `t_span.1` starting at `y0` and writes ONLY the
+/// terminal state $y(t_1)$ into `y_end_out`, optionally recording accepted quartic dense
+/// segments into a reusable [`FlatDenseTrajectory`] with zero per-step heap allocations.
+pub fn solve_rk45_terminal_with_workspace<S: OdeSystem>(
     system: &S,
     t_span: (f64, f64),
     y0: &[f64],
-    t_eval: &[f64],
     config: &Rk45Config,
     workspace: &mut Rk45Workspace,
-    out_y_flat: &mut [f64],
+    mut dense_out: Option<&mut FlatDenseTrajectory>,
+    y_end_out: &mut [f64],
 ) -> Result<OdeDiagnostics> {
     let dim = system.dim();
-    if dim == 0 || y0.len() != dim {
+    if dim == 0 || y0.len() != dim || y_end_out.len() != dim {
         return Err(EpidemicError::DimensionMismatch {
-            expected: format!("non-empty y0 len == {dim}"),
-            actual: format!("len == {}", y0.len()),
-        });
-    }
-    let expected_flat = t_eval.len().saturating_mul(dim);
-    if out_y_flat.len() != expected_flat {
-        return Err(EpidemicError::DimensionMismatch {
-            expected: format!("out_y_flat len == {expected_flat}"),
-            actual: format!("len == {}", out_y_flat.len()),
+            expected: format!("non-empty y0 and y_end_out len == {dim}"),
+            actual: format!("y0={}, y_end_out={}", y0.len(), y_end_out.len()),
         });
     }
     let (t0, t1) = t_span;
@@ -1007,15 +1139,248 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
     }
     if y0.iter().any(|v| !v.is_finite()) {
         return Err(EpidemicError::NonFiniteValue {
-            context: "ode::solve_rk45_flat_with_workspace initial state y0",
+            context: "ode::solve_rk45_terminal_with_workspace initial state y0",
+        });
+    }
+    config.validate(dim)?;
+    if let Some(ref mut d) = dense_out {
+        d.clear(dim);
+    }
+    if t0 == t1 {
+        y_end_out.copy_from_slice(y0);
+        return Ok(OdeDiagnostics::default());
+    }
+
+    workspace.ensure_dim(dim);
+    let Rk45Workspace {
+        y,
+        y_tmp,
+        y_new,
+        k1,
+        k2,
+        k3,
+        k4,
+        k5,
+        k6,
+        k7,
+        y1_init,
+        f1_init,
+        ..
+    } = workspace;
+
+    y.copy_from_slice(y0);
+    let dir = if t1 > t0 { 1.0 } else { -1.0 };
+    let mut diag = OdeDiagnostics::default();
+
+    system.rhs(t0, y, k1)?;
+    diag.n_fev += 1;
+    if k1.iter().any(|v| !v.is_finite()) {
+        return Err(EpidemicError::NonFiniteValue {
+            context: "ode::solve_rk45_terminal_with_workspace initial rhs",
+        });
+    }
+
+    let mut h_abs = match config.initial_step {
+        Some(h_init) => h_init.min((t1 - t0).abs()).min(config.max_step),
+        None => select_initial_step(
+            system,
+            t0,
+            t1,
+            y,
+            k1,
+            config,
+            y1_init,
+            f1_init,
+            &mut diag.n_fev,
+        )?,
+    };
+
+    let mut t = t0;
+    let mut step_rejected_prev = false;
+    let mut prev_err: Option<f64> = None;
+
+    while (t1 - t) * dir > 0.0 {
+        if diag.n_accepted + diag.n_rejected >= config.max_steps {
+            return Err(EpidemicError::MaxStepsExceeded {
+                max_steps: config.max_steps,
+                t,
+            });
+        }
+
+        let min_step = config
+            .min_step
+            .max(10.0 * f64::EPSILON * t.abs().max(t1.abs()))
+            .max(f64::MIN_POSITIVE);
+
+        let rem = (t1 - t).abs();
+        let mut hit_end = h_abs >= rem;
+        let (h, t_new) = if hit_end {
+            (t1 - t, t1)
+        } else {
+            let h_signed = dir * h_abs;
+            let tn = t + h_signed;
+            if (tn - t1) * dir >= 0.0 {
+                hit_end = true;
+                (t1 - t, t1)
+            } else {
+                (h_signed, tn)
+            }
+        };
+
+        if !hit_end && h.abs() < min_step {
+            return Err(EpidemicError::StepSizeUnderflow { t, h });
+        }
+
+        rk45_stage2(dim, h, y, k1, y_tmp);
+        system.rhs(t + DP5_C[1] * h, y_tmp, k2)?;
+
+        rk45_stage3(dim, h, y, k1, k2, y_tmp);
+        system.rhs(t + DP5_C[2] * h, y_tmp, k3)?;
+
+        rk45_stage4(dim, h, y, k1, k2, k3, y_tmp);
+        system.rhs(t + DP5_C[3] * h, y_tmp, k4)?;
+
+        rk45_stage5(dim, h, y, k1, k2, k3, k4, y_tmp);
+        system.rhs(t + DP5_C[4] * h, y_tmp, k5)?;
+
+        rk45_stage6(dim, h, y, k1, k2, k3, k4, k5, y_tmp);
+        system.rhs(t + DP5_C[5] * h, y_tmp, k6)?;
+
+        rk45_propagate_5th(dim, h, y, k1, k3, k4, k5, k6, y_new);
+
+        system.rhs(t_new, y_new, k7)?;
+        diag.n_fev += 6;
+
+        let finite_step = both_finite_unrolled(y_new, k7);
+        let h_attempted = h.abs();
+        if !finite_step {
+            diag.n_rejected += 1;
+            step_rejected_prev = true;
+            h_abs = h_attempted * config.min_factor;
+            if h_abs < min_step {
+                return Err(EpidemicError::NonFiniteValue {
+                    context: "ode::solve_rk45_terminal_with_workspace stage evaluation",
+                });
+            }
+            continue;
+        }
+
+        let err = compute_scaled_rms_error(dim, h, config, y, y_new, k1, k3, k4, k5, k6, k7);
+        if !err.is_finite() {
+            diag.n_rejected += 1;
+            step_rejected_prev = true;
+            h_abs = h_attempted * config.min_factor;
+            if h_abs < min_step {
+                return Err(EpidemicError::NonFiniteValue {
+                    context: "ode::solve_rk45_terminal_with_workspace error norm",
+                });
+            }
+            continue;
+        }
+
+        if err <= 1.0 {
+            diag.n_accepted += 1;
+            if let Some(ref mut d) = dense_out {
+                d.push_segment(t, t_new, h, y, [k1, k2, k3, k4, k5, k6, k7]);
+            }
+            t = t_new;
+            std::mem::swap(y, y_new);
+            std::mem::swap(k1, k7);
+
+            let mut factor = if config.use_pi_controller {
+                let e_curr = err.max(1e-16);
+                let e_prev = prev_err.unwrap_or(e_curr).max(1e-16);
+                (config.safety_factor * e_curr.powf(-0.14) * e_prev.powf(0.08))
+                    .clamp(config.min_factor, config.max_factor)
+            } else if err == 0.0 {
+                config.max_factor
+            } else {
+                (config.safety_factor * err.powf(-0.2)).clamp(config.min_factor, config.max_factor)
+            };
+
+            if step_rejected_prev {
+                factor = factor.min(1.0);
+            }
+            step_rejected_prev = false;
+            prev_err = Some(err);
+            h_abs = (h_attempted * factor).min(config.max_step);
+        } else {
+            diag.n_rejected += 1;
+            step_rejected_prev = true;
+            let factor = (config.safety_factor * err.powf(-0.2)).clamp(config.min_factor, 1.0);
+            h_abs = h_attempted * factor;
+            if h_abs < min_step {
+                return Err(EpidemicError::StepSizeUnderflow { t, h: dir * h_abs });
+            }
+        }
+    }
+
+    y_end_out.copy_from_slice(&y[..dim]);
+    Ok(diag)
+}
+
+/// 4x-unrolled finiteness check for two equal-length state/stage slices (`y_new`, `k7`),
+/// avoiding early-exit branch mispredictions on valid steps.
+#[inline(always)]
+fn both_finite_unrolled(a: &[f64], b: &[f64]) -> bool {
+    let n = a.len().min(b.len());
+    let (ac, ar) = a[..n].as_chunks::<4>();
+    let (bc, br) = b[..n].as_chunks::<4>();
+    let mut ok = true;
+    for (a4, b4) in ac.iter().zip(bc.iter()) {
+        ok &= a4[0].is_finite()
+            & a4[1].is_finite()
+            & a4[2].is_finite()
+            & a4[3].is_finite()
+            & b4[0].is_finite()
+            & b4[1].is_finite()
+            & b4[2].is_finite()
+            & b4[3].is_finite();
+    }
+    for (&av, &bv) in ar.iter().zip(br.iter()) {
+        ok &= av.is_finite() & bv.is_finite();
+    }
+    ok
+}
+
+/// Integrates `system` over `t_span` using reusable `workspace` and invokes `on_eval(eval_idx, state)`
+/// immediately as each `t_eval[eval_idx]` is reached while the interpolated state stays hot in L1d
+/// cache (eliminating large `t_eval.len() * dim` trajectory buffers and heap allocations).
+pub fn solve_rk45_observe_with_workspace<S, F>(
+    system: &S,
+    t_span: (f64, f64),
+    y0: &[f64],
+    t_eval: &[f64],
+    config: &Rk45Config,
+    workspace: &mut Rk45Workspace,
+    mut on_eval: F,
+) -> Result<OdeDiagnostics>
+where
+    S: OdeSystem,
+    F: FnMut(usize, &[f64]) -> Result<()>,
+{
+    let dim = system.dim();
+    if dim == 0 || y0.len() != dim {
+        return Err(EpidemicError::DimensionMismatch {
+            expected: format!("non-empty y0 len == {dim}"),
+            actual: format!("len == {}", y0.len()),
+        });
+    }
+    let (t0, t1) = t_span;
+    if !t0.is_finite() || !t1.is_finite() {
+        return Err(EpidemicError::InvalidTimeSpan { t0, t1 });
+    }
+    if y0.iter().any(|v| !v.is_finite()) {
+        return Err(EpidemicError::NonFiniteValue {
+            context: "ode::solve_rk45_observe_with_workspace initial state y0",
         });
     }
     config.validate(dim)?;
     validate_t_eval(t0, t1, t_eval)?;
 
     if t0 == t1 {
-        for slot in out_y_flat.chunks_exact_mut(dim) {
-            slot.copy_from_slice(y0);
+        for idx in 0..t_eval.len() {
+            on_eval(idx, y0)?;
         }
         return Ok(OdeDiagnostics::default());
     }
@@ -1025,6 +1390,7 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
         y,
         y_tmp,
         y_new,
+        eval_buf,
         k1,
         k2,
         k3,
@@ -1045,7 +1411,7 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
     diag.n_fev += 1;
     if k1.iter().any(|v| !v.is_finite()) {
         return Err(EpidemicError::NonFiniteValue {
-            context: "ode::solve_rk45_flat_with_workspace initial rhs",
+            context: "ode::solve_rk45_observe_with_workspace initial rhs",
         });
     }
 
@@ -1066,7 +1432,7 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
 
     let mut eval_idx = 0_usize;
     while eval_idx < t_eval.len() && (t_eval[eval_idx] - t0) * dir <= 0.0 {
-        out_y_flat[eval_idx * dim..(eval_idx + 1) * dim].copy_from_slice(y);
+        on_eval(eval_idx, y)?;
         eval_idx += 1;
     }
 
@@ -1126,7 +1492,7 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
         system.rhs(t_new, y_new, k7)?;
         diag.n_fev += 6;
 
-        let finite_step = y_new.iter().all(|v| v.is_finite()) && k7.iter().all(|v| v.is_finite());
+        let finite_step = both_finite_unrolled(y_new, k7);
         let h_attempted = h.abs();
         if !finite_step {
             diag.n_rejected += 1;
@@ -1134,7 +1500,7 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
             h_abs = h_attempted * config.min_factor;
             if h_abs < min_step {
                 return Err(EpidemicError::NonFiniteValue {
-                    context: "ode::solve_rk45_flat_with_workspace stage evaluation",
+                    context: "ode::solve_rk45_observe_with_workspace stage evaluation",
                 });
             }
             continue;
@@ -1148,7 +1514,7 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
             h_abs = h_attempted * config.min_factor;
             if h_abs < min_step {
                 return Err(EpidemicError::NonFiniteValue {
-                    context: "ode::solve_rk45_flat_with_workspace error norm",
+                    context: "ode::solve_rk45_observe_with_workspace error norm",
                 });
             }
             continue;
@@ -1158,23 +1524,37 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
             diag.n_accepted += 1;
 
             if eval_idx < t_eval.len() && (hit_end || (t_eval[eval_idx] - t_new) * dir <= 0.0) {
-                let mut computed_q = false;
-                while eval_idx < t_eval.len()
-                    && (hit_end || (t_eval[eval_idx] - t_new) * dir <= 0.0)
-                {
+                let single_pt = eval_idx + 1 >= t_eval.len()
+                    || (!hit_end && (t_eval[eval_idx + 1] - t_new) * dir > 0.0);
+                if single_pt {
                     let te = t_eval[eval_idx];
-                    let out_slice = &mut out_y_flat[eval_idx * dim..(eval_idx + 1) * dim];
                     if (te - t_new).abs() == 0.0 {
-                        out_slice.copy_from_slice(y_new);
+                        on_eval(eval_idx, y_new)?;
                     } else {
-                        if !computed_q {
-                            compute_dense_q_coeffs(dim, [k1, k2, k3, k4, k5, k6, k7], q_buf);
-                            computed_q = true;
-                        }
                         let theta = (te - t) / h;
-                        eval_dense_q_coeffs(h, theta, y, q_buf, out_slice);
+                        eval_dense_single_theta(h, theta, y, k1, k3, k4, k5, k6, k7, eval_buf);
+                        on_eval(eval_idx, eval_buf)?;
                     }
                     eval_idx += 1;
+                } else {
+                    let mut computed_q = false;
+                    while eval_idx < t_eval.len()
+                        && (hit_end || (t_eval[eval_idx] - t_new) * dir <= 0.0)
+                    {
+                        let te = t_eval[eval_idx];
+                        if (te - t_new).abs() == 0.0 {
+                            on_eval(eval_idx, y_new)?;
+                        } else {
+                            if !computed_q {
+                                compute_dense_q_coeffs(dim, [k1, k2, k3, k4, k5, k6, k7], q_buf);
+                                computed_q = true;
+                            }
+                            let theta = (te - t) / h;
+                            eval_dense_q_coeffs(h, theta, y, q_buf, eval_buf);
+                            on_eval(eval_idx, eval_buf)?;
+                        }
+                        eval_idx += 1;
+                    }
                 }
             }
 
@@ -1211,6 +1591,40 @@ pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
     }
 
     Ok(diag)
+}
+
+/// Integrates `system` over `t_span` and writes evaluated states at `t_eval` into a contiguous
+/// flat buffer `out_y_flat` (`t_eval.len() * system.dim()`) using reusable `workspace` with
+/// zero heap allocations inside the integration loop.
+pub fn solve_rk45_flat_with_workspace<S: OdeSystem>(
+    system: &S,
+    t_span: (f64, f64),
+    y0: &[f64],
+    t_eval: &[f64],
+    config: &Rk45Config,
+    workspace: &mut Rk45Workspace,
+    out_y_flat: &mut [f64],
+) -> Result<OdeDiagnostics> {
+    let dim = system.dim();
+    let expected_flat = t_eval.len().saturating_mul(dim);
+    if out_y_flat.len() != expected_flat {
+        return Err(EpidemicError::DimensionMismatch {
+            expected: format!("out_y_flat len == {expected_flat}"),
+            actual: format!("len == {}", out_y_flat.len()),
+        });
+    }
+    solve_rk45_observe_with_workspace(
+        system,
+        t_span,
+        y0,
+        t_eval,
+        config,
+        workspace,
+        |idx, state| {
+            out_y_flat[idx * dim..(idx + 1) * dim].copy_from_slice(state);
+            Ok(())
+        },
+    )
 }
 
 /// Integrates `system` from `t_span.0` to `t_span.1` starting at `y0` using adaptive
@@ -1281,6 +1695,7 @@ pub fn solve_rk45_with_workspace<S: OdeSystem>(
         q_buf,
         y1_init,
         f1_init,
+        ..
     } = workspace;
 
     let dir = if t1 > t0 { 1.0 } else { -1.0 };
@@ -1385,7 +1800,7 @@ pub fn solve_rk45_with_workspace<S: OdeSystem>(
         system.rhs(t_new, y_new, k7)?;
         diag.n_fev += 6;
 
-        let finite_step = y_new.iter().all(|v| v.is_finite()) && k7.iter().all(|v| v.is_finite());
+        let finite_step = both_finite_unrolled(y_new, k7);
         let h_attempted = h.abs();
 
         if !finite_step {

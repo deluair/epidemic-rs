@@ -354,13 +354,24 @@ fn resolve_si_weights(si: &SerialInterval) -> Result<Vec<f64>> {
     }
 }
 
-/// Computes daily total infectiousness $\Lambda_t = \sum_{s=1}^{\min(t, S)} I_{t-s} w_s$.
-pub fn compute_total_infectiousness(incidence: &[f64], si_weights: &[f64]) -> Result<Vec<f64>> {
+/// Computes daily total infectiousness $\Lambda_t = \sum_{s=1}^{\min(t, S)} I_{t-s} w_s$
+/// directly into preallocated `lambda_out` (length `incidence.len()`) without heap allocation.
+pub fn compute_total_infectiousness_into(
+    incidence: &[f64],
+    si_weights: &[f64],
+    lambda_out: &mut [f64],
+) -> Result<()> {
     validate_incidence(incidence)?;
     if si_weights.is_empty() {
         return Err(EpidemicError::InvalidDistribution {
             context: "serial_interval",
             reason: "serial interval weights must be non-empty",
+        });
+    }
+    if lambda_out.len() != incidence.len() {
+        return Err(EpidemicError::DimensionMismatch {
+            expected: format!("lambda_out len == {}", incidence.len()),
+            actual: format!("len == {}", lambda_out.len()),
         });
     }
     for &w in si_weights {
@@ -374,7 +385,7 @@ pub fn compute_total_infectiousness(incidence: &[f64], si_weights: &[f64]) -> Re
 
     let n = incidence.len();
     let s_len = si_weights.len();
-    let mut lambda = vec![0.0_f64; n];
+    lambda_out[0] = 0.0;
     for t in 1..n {
         let max_s = t.min(s_len);
         // Neumaier compensated convolution sum for Lambda_t.
@@ -390,8 +401,15 @@ pub fn compute_total_infectiousness(incidence: &[f64], si_weights: &[f64]) -> Re
             }
             sum = next;
         }
-        lambda[t] = sum + comp;
+        lambda_out[t] = sum + comp;
     }
+    Ok(())
+}
+
+/// Computes daily total infectiousness $\Lambda_t = \sum_{s=1}^{\min(t, S)} I_{t-s} w_s$.
+pub fn compute_total_infectiousness(incidence: &[f64], si_weights: &[f64]) -> Result<Vec<f64>> {
+    let mut lambda = vec![0.0_f64; incidence.len()];
+    compute_total_infectiousness_into(incidence, si_weights, &mut lambda)?;
     Ok(lambda)
 }
 
@@ -719,8 +737,10 @@ pub fn estimate_rt_uncertain_si_parallel(
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(spec.seed);
     let m = spec.num_si_samples;
     let t_len = incidence.len();
-    let mut lambdas_flat = vec![0.0_f64; m * t_len];
-    for s_idx in 0..m {
+    // Draw (mu_m, sd_m) pairs sequentially from the deterministic PRNG stream, then compute
+    // shifted-Gamma SI kernels and infectiousness convolutions in parallel directly into flat storage.
+    let mut si_params = Vec::with_capacity(m);
+    for _ in 0..m {
         let mu_m = rng.trunc_normal(
             spec.mean_si,
             spec.std_mean_si,
@@ -733,9 +753,74 @@ pub fn estimate_rt_uncertain_si_parallel(
             spec.min_std_si,
             spec.max_std_si,
         )?;
-        let w_m = discrete_si_gamma(mu_m, sd_m, None)?;
-        let lam_m = compute_total_infectiousness(incidence, &w_m)?;
-        lambdas_flat[s_idx * t_len..(s_idx + 1) * t_len].copy_from_slice(&lam_m);
+        si_params.push((mu_m, sd_m));
+    }
+
+    let hw = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let si_workers = if num_threads == 0 {
+        if m >= 16 {
+            hw
+        } else {
+            1
+        }
+    } else {
+        num_threads
+    }
+    .min(m)
+    .max(1);
+
+    let mut lambdas_flat = vec![0.0_f64; m * t_len];
+    if si_workers == 1 {
+        for (s_idx, &(mu_m, sd_m)) in si_params.iter().enumerate() {
+            let w_m = discrete_si_gamma(mu_m, sd_m, None)?;
+            compute_total_infectiousness_into(
+                incidence,
+                &w_m,
+                &mut lambdas_flat[s_idx * t_len..(s_idx + 1) * t_len],
+            )?;
+        }
+    } else {
+        let si_chunk = m.div_ceil(si_workers);
+        let mut si_errs: Vec<Result<()>> = Vec::with_capacity(si_workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(si_workers);
+            let mut rem = lambdas_flat.as_mut_slice();
+            let mut s_start = 0_usize;
+            while s_start < m {
+                let len = si_chunk.min(m - s_start);
+                let (slot, next_rem) = rem.split_at_mut(len * t_len);
+                rem = next_rem;
+                let params_chunk = &si_params[s_start..s_start + len];
+                s_start += len;
+
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (local_i, &(mu_m, sd_m)) in params_chunk.iter().enumerate() {
+                        let w_m = discrete_si_gamma(mu_m, sd_m, None)?;
+                        compute_total_infectiousness_into(
+                            incidence,
+                            &w_m,
+                            &mut slot[local_i * t_len..(local_i + 1) * t_len],
+                        )?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(res) => si_errs.push(res),
+                    Err(_) => si_errs.push(Err(EpidemicError::ConvergenceFailure {
+                        algorithm: "epiestim::estimate_rt_uncertain_si_parallel SI worker panicked",
+                        iterations: 0,
+                        residual: f64::NAN,
+                    })),
+                }
+            }
+        });
+        for res in si_errs {
+            res?;
+        }
     }
 
     let n_windows = t_len - window_size;
@@ -763,9 +848,6 @@ pub fn estimate_rt_uncertain_si_parallel(
     };
     let mut estimates = vec![zero_pt; n_windows];
 
-    let hw = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
     let workers = if num_threads == 0 {
         if n_windows >= 16 {
             hw
@@ -994,35 +1076,47 @@ pub fn estimate_renewal_qmle_parallel(
     let r_hat = sum_i / sum_lam;
     let se_analytic = sum_i.sqrt() / sum_lam;
 
-    let mut res_sq_terms = Vec::with_capacity(n_obs);
-    let mut residuals = Vec::with_capacity(n_obs);
-    let mut pearson_terms = Vec::with_capacity(n_obs);
-    let mut dev_terms = Vec::with_capacity(n_obs);
+    let neumaier_acc = |sum: &mut f64, comp: &mut f64, x: f64| {
+        let t = *sum + x;
+        if sum.abs() >= x.abs() {
+            *comp += (*sum - t) + x;
+        } else {
+            *comp += (x - t) + *sum;
+        }
+        *sum = t;
+    };
+
+    let mut meat_s = 0.0_f64;
+    let mut meat_c = 0.0_f64;
+    let mut pearson_s = 0.0_f64;
+    let mut pearson_c = 0.0_f64;
+    let mut dev_s = 0.0_f64;
+    let mut dev_c = 0.0_f64;
     let mut n_pos = 0_usize;
 
     for k in 0..n_obs {
         let y_k = inc_slice[k];
         let mu_k = r_hat * lam_slice[k];
         let u_k = y_k - mu_k;
-        residuals.push(u_k);
-        res_sq_terms.push(u_k * u_k);
+        let u2 = u_k * u_k;
+        neumaier_acc(&mut meat_s, &mut meat_c, u2);
         if mu_k > 0.0 {
             n_pos += 1;
-            pearson_terms.push((u_k * u_k) / mu_k);
+            neumaier_acc(&mut pearson_s, &mut pearson_c, u2 / mu_k);
             let dev_k = if y_k > 0.0 {
                 2.0 * (y_k * (y_k / mu_k).ln() - (y_k - mu_k))
             } else {
                 2.0 * mu_k
             };
-            dev_terms.push(dev_k.max(0.0));
+            neumaier_acc(&mut dev_s, &mut dev_c, dev_k.max(0.0));
         }
     }
 
-    let meat_hc = neumaier_sum(&res_sq_terms);
+    let meat_hc = meat_s + meat_c;
     let dof_hc = (n_obs as f64) / ((n_obs - 1) as f64);
     let se_sandwich_hc1 = (dof_hc * meat_hc).sqrt() / sum_lam;
 
-    let pearson_chi2 = neumaier_sum(&pearson_terms);
+    let pearson_chi2 = pearson_s + pearson_c;
     let (dispersion_phi, overdispersion_p_value) = if n_pos >= 2 {
         let df = (n_pos - 1) as f64;
         (pearson_chi2 / df, chi2_sf(pearson_chi2, df)?)
@@ -1030,7 +1124,7 @@ pub fn estimate_renewal_qmle_parallel(
         (1.0, 1.0)
     };
     let se_quasi_poisson = dispersion_phi.max(0.0).sqrt() * se_analytic;
-    let poisson_deviance = neumaier_sum(&dev_terms);
+    let poisson_deviance = dev_s + dev_c;
 
     // Cluster-robust sandwich SE with exact G / (G - 1) small-sample correction.
     let (se_cluster, n_clusters, p_value_cluster) = if let Some(cids) = cluster_ids {
@@ -1048,12 +1142,17 @@ pub fn estimate_renewal_qmle_parallel(
         let mut cluster_sums = vec![0.0_f64; g];
         for (obs_idx, &cid) in cids.iter().enumerate() {
             if let Ok(pos) = unique_ids.binary_search(&cid) {
-                cluster_sums[pos] += residuals[obs_idx];
+                let u_k = inc_slice[obs_idx] - r_hat * lam_slice[obs_idx];
+                cluster_sums[pos] += u_k;
             }
         }
-        let cluster_sq: Vec<f64> = cluster_sums.iter().map(|&s| s * s).collect();
+        let mut csq_s = 0.0_f64;
+        let mut csq_c = 0.0_f64;
+        for &s in &cluster_sums {
+            neumaier_acc(&mut csq_s, &mut csq_c, s * s);
+        }
         let g_f = g as f64;
-        let se_c = ((g_f / (g_f - 1.0)) * neumaier_sum(&cluster_sq)).sqrt() / sum_lam;
+        let se_c = ((g_f / (g_f - 1.0)) * (csq_s + csq_c)).sqrt() / sum_lam;
         let p_c = if se_c > 0.0 {
             let t_c = ((r_hat - 1.0) / se_c).abs();
             (2.0 * student_t_sf(t_c, g_f - 1.0)?).clamp(0.0, 1.0)

@@ -435,10 +435,12 @@ impl SweepState {
 }
 
 /// Executes one forward epidemiological pass and backward Bellman pass into preallocated `out`
-/// with zero heap allocations.
+/// with zero heap allocations, fast-pathing laissez-faire (`!has_tax`) to avoid redundant
+/// static-labor square roots and steady-state recovered/infected log utilities.
 fn forward_backward_sweep_into(
     params: &ErtParams,
     mu_path: &[f64],
+    has_tax: bool,
     n_s_in: &[f64],
     gamma_in: &[f64],
     out: &mut SweepState,
@@ -458,102 +460,177 @@ fn forward_backward_sweep_into(
     out.r[0] = 0.0;
     out.d[0] = 0.0;
 
+    let n_ss = params.steady_state_hours();
+    let c_ss = params.steady_state_consumption();
+    let c_i_ss = phi * c_ss;
+    let u_r_ss = params.steady_state_utility();
+    let flow_i_ss = params.flow_utility(c_i_ss, n_ss);
+    let u_i_ss = (flow_i_ss + beta * params.pi_r * u_r_ss)
+        / (1.0 - beta * (1.0 - params.pi_r - params.pi_d0));
+
     // Forward epidemic pass t = 0 .. h-1
-    for t in 0..h {
-        let mu = mu_path[t];
-        let gam = gamma_in[t].max(0.0);
-        let one_plus_mu = 1.0 + mu;
+    if !has_tax {
+        for t in 0..h {
+            let ns = n_s_in[t].max(0.0);
+            let cs = a * ns;
+            if cs <= 0.0 || !cs.is_finite() {
+                return Err(EpidemicError::NonFiniteValue {
+                    context: "ert_macro::forward_backward_sweep (non-positive consumption)",
+                });
+            }
+            out.n_r[t] = n_ss;
+            out.c_r[t] = c_ss;
+            out.n_i[t] = n_ss;
+            out.c_i[t] = c_i_ss;
+            out.c_s[t] = cs;
+            out.gamma_out[t] = 0.0;
 
-        let nr = solve_static_labor(a, theta, gam);
-        let cr = (a * nr + gam) / one_plus_mu;
-        let ni = solve_static_labor(phi * a, theta, gam);
-        let ci = (phi * a * ni + gam) / one_plus_mu;
-        let ns = n_s_in[t].max(0.0);
-        let cs = (a * ns + gam) / one_plus_mu;
-        if cs <= 0.0 || !cs.is_finite() {
-            return Err(EpidemicError::NonFiniteValue {
-                context: "ert_macro::forward_backward_sweep (non-positive consumption)",
-            });
+            let it = out.i[t];
+            let st = out.s[t];
+            let rt = out.r[t];
+
+            let tau_t =
+                (params.pi1 * cs * (it * c_i_ss) + params.pi2 * ns * (it * n_ss) + params.pi3 * it)
+                    .clamp(0.0, 1.0);
+            let t_new = st * tau_t;
+            let pi_d_t = (params.pi_d0 + params.kappa * it * it).min(1.0 - params.pi_r);
+
+            out.tau[t] = tau_t;
+            out.new_inf[t] = t_new;
+            out.s[t + 1] = (st - t_new).max(0.0);
+            out.i[t + 1] = (it + t_new - (params.pi_r + pi_d_t) * it).max(0.0);
+            out.r[t + 1] = rt + params.pi_r * it;
+            out.d[t + 1] = out.d[t] + pi_d_t * it;
         }
+    } else {
+        for t in 0..h {
+            let mu = mu_path[t];
+            let gam = gamma_in[t].max(0.0);
+            let one_plus_mu = 1.0 + mu;
 
-        out.n_r[t] = nr;
-        out.c_r[t] = cr;
-        out.n_i[t] = ni;
-        out.c_i[t] = ci;
-        out.c_s[t] = cs;
+            let nr = solve_static_labor(a, theta, gam);
+            let cr = (a * nr + gam) / one_plus_mu;
+            let ni = solve_static_labor(phi * a, theta, gam);
+            let ci = (phi * a * ni + gam) / one_plus_mu;
+            let ns = n_s_in[t].max(0.0);
+            let cs = (a * ns + gam) / one_plus_mu;
+            if cs <= 0.0 || !cs.is_finite() {
+                return Err(EpidemicError::NonFiniteValue {
+                    context: "ert_macro::forward_backward_sweep (non-positive consumption)",
+                });
+            }
 
-        let it = out.i[t];
-        let st = out.s[t];
-        let rt = out.r[t];
+            out.n_r[t] = nr;
+            out.c_r[t] = cr;
+            out.n_i[t] = ni;
+            out.c_i[t] = ci;
+            out.c_s[t] = cs;
 
-        let tau_t = (params.pi1 * cs * (it * ci) + params.pi2 * ns * (it * ni) + params.pi3 * it)
-            .clamp(0.0, 1.0);
-        let t_new = st * tau_t;
-        let pi_d_t = (params.pi_d0 + params.kappa * it * it).min(1.0 - params.pi_r);
+            let it = out.i[t];
+            let st = out.s[t];
+            let rt = out.r[t];
 
-        out.tau[t] = tau_t;
-        out.new_inf[t] = t_new;
-        out.s[t + 1] = (st - t_new).max(0.0);
-        out.i[t + 1] = (it + t_new - (params.pi_r + pi_d_t) * it).max(0.0);
-        out.r[t + 1] = rt + params.pi_r * it;
-        out.d[t + 1] = out.d[t] + pi_d_t * it;
+            let tau_t =
+                (params.pi1 * cs * (it * ci) + params.pi2 * ns * (it * ni) + params.pi3 * it)
+                    .clamp(0.0, 1.0);
+            let t_new = st * tau_t;
+            let pi_d_t = (params.pi_d0 + params.kappa * it * it).min(1.0 - params.pi_r);
 
-        // Exact ERT (2021, RFS, Eq. 18) government budget balance over living population (S_t + I_t + R_t):
-        // (S_t + I_t + R_t) * Gamma_t = mu_t * (S_t * c_t^s + I_t * c_t^i + R_t * c_t^r), preserving C_t == Y_t.
-        let living = st + it + rt;
-        out.gamma_out[t] = if living > 0.0 {
-            mu * (st * cs + it * ci + rt * cr) / living
-        } else {
-            0.0
-        };
+            out.tau[t] = tau_t;
+            out.new_inf[t] = t_new;
+            out.s[t + 1] = (st - t_new).max(0.0);
+            out.i[t + 1] = (it + t_new - (params.pi_r + pi_d_t) * it).max(0.0);
+            out.r[t + 1] = rt + params.pi_r * it;
+            out.d[t + 1] = out.d[t] + pi_d_t * it;
+
+            // Exact ERT (2021, RFS, Eq. 18) government budget balance over living population (S_t + I_t + R_t):
+            // (S_t + I_t + R_t) * Gamma_t = mu_t * (S_t * c_t^s + I_t * c_t^i + R_t * c_t^r), preserving C_t == Y_t.
+            let living = st + it + rt;
+            out.gamma_out[t] = if living > 0.0 {
+                mu * (st * cs + it * ci + rt * cr) / living
+            } else {
+                0.0
+            };
+        }
     }
 
     // Terminal steady-state Bellman values at t = H
-    let u_r_ss = params.steady_state_utility();
-    let n_ss = params.steady_state_hours();
-    let c_i_ss = phi * params.steady_state_consumption();
-    let u_i_ss = (params.flow_utility(c_i_ss, n_ss) + beta * params.pi_r * u_r_ss)
-        / (1.0 - beta * (1.0 - params.pi_r - params.pi_d0));
-
     out.u_r[h] = u_r_ss;
     out.u_i[h] = u_i_ss;
     out.u_s[h] = u_r_ss;
 
     // Backward Bellman pass t = H-1 .. 0
-    for t in (0..h).rev() {
-        let mu = mu_path[t];
-        let gam = gamma_in[t].max(0.0);
-        let one_plus_mu = 1.0 + mu;
-        let it = out.i[t];
-        let pi_d_t = (params.pi_d0 + params.kappa * it * it).min(1.0 - params.pi_r);
+    if !has_tax {
+        let m_pref = params.pi1 * a * c_i_ss + params.pi2 * n_ss;
+        let tau_pref = params.pi1 * a * c_i_ss + params.pi2 * n_ss;
+        for t in (0..h).rev() {
+            let it = out.i[t];
+            let pi_d_t = (params.pi_d0 + params.kappa * it * it).min(1.0 - params.pi_r);
 
-        out.u_r[t] = params.flow_utility(out.c_r[t], out.n_r[t]) + beta * out.u_r[t + 1];
-        out.u_i[t] = params.flow_utility(out.c_i[t], out.n_i[t])
-            + beta * ((1.0 - params.pi_r - pi_d_t) * out.u_i[t + 1] + params.pi_r * out.u_r[t + 1]);
+            out.u_r[t] = u_r_ss;
+            out.u_i[t] = flow_i_ss
+                + beta * ((1.0 - params.pi_r - pi_d_t) * out.u_i[t + 1] + params.pi_r * u_r_ss);
 
-        // Exact ERT (2021, RFS, Sec. 3.4, Eq. 14) vaccine arrival Bellman:
-        // U_t^s = u(c_t^s, n_t^s) + beta * [ (1 - tau_t) * ((1 - delta_v) U_{t+1}^s + delta_v U_{t+1}^r) + tau_t U_{t+1}^i ].
-        let u_uninfected_next = (1.0 - delta_v) * out.u_s[t + 1] + delta_v * out.u_r[t + 1];
-        let delta_next = beta * (u_uninfected_next - out.u_i[t + 1]);
-        let m_t = delta_next
-            * (params.pi1 * (a / one_plus_mu) * (it * out.c_i[t]) + params.pi2 * (it * out.n_i[t]));
-        out.m_marginal[t] = m_t;
+            let u_uninfected_next = (1.0 - delta_v) * out.u_s[t + 1] + delta_v * u_r_ss;
+            let delta_next = beta * (u_uninfected_next - out.u_i[t + 1]);
+            let m_t = delta_next * m_pref * it;
+            out.m_marginal[t] = m_t;
 
-        let ns_opt = solve_susceptible_labor(a, theta, gam, m_t);
-        let cs_opt = (a * ns_opt + gam) / one_plus_mu;
-        if cs_opt <= 0.0 || !cs_opt.is_finite() {
-            return Err(EpidemicError::NonFiniteValue {
-                context: "ert_macro::forward_backward_sweep (backward optimal consumption)",
-            });
+            // Exact zero-transfer susceptible labor root: A / (A n) - theta n - M = 0 => theta n^2 + M n - 1 = 0
+            let disc = (m_t * m_t + 4.0 * theta).sqrt();
+            let ns_opt = if m_t <= 0.0 {
+                ((-m_t + disc) / (2.0 * theta)).max(0.0)
+            } else {
+                (2.0 / (m_t + disc)).max(0.0)
+            };
+            let cs_opt = a * ns_opt;
+            if cs_opt <= 0.0 || !cs_opt.is_finite() {
+                return Err(EpidemicError::NonFiniteValue {
+                    context: "ert_macro::forward_backward_sweep (backward optimal consumption)",
+                });
+            }
+            let tau_opt = (tau_pref * ns_opt * it + params.pi3 * it).clamp(0.0, 1.0);
+            out.u_s[t] = params.flow_utility(cs_opt, ns_opt)
+                + beta * ((1.0 - tau_opt) * u_uninfected_next + tau_opt * out.u_i[t + 1]);
+            out.n_s_out[t] = ns_opt;
         }
-        let tau_opt = (params.pi1 * cs_opt * (it * out.c_i[t])
-            + params.pi2 * ns_opt * (it * out.n_i[t])
-            + params.pi3 * it)
-            .clamp(0.0, 1.0);
+    } else {
+        for t in (0..h).rev() {
+            let mu = mu_path[t];
+            let gam = gamma_in[t].max(0.0);
+            let one_plus_mu = 1.0 + mu;
+            let it = out.i[t];
+            let pi_d_t = (params.pi_d0 + params.kappa * it * it).min(1.0 - params.pi_r);
 
-        out.u_s[t] = params.flow_utility(cs_opt, ns_opt)
-            + beta * ((1.0 - tau_opt) * u_uninfected_next + tau_opt * out.u_i[t + 1]);
-        out.n_s_out[t] = ns_opt;
+            out.u_r[t] = params.flow_utility(out.c_r[t], out.n_r[t]) + beta * out.u_r[t + 1];
+            out.u_i[t] = params.flow_utility(out.c_i[t], out.n_i[t])
+                + beta
+                    * ((1.0 - params.pi_r - pi_d_t) * out.u_i[t + 1]
+                        + params.pi_r * out.u_r[t + 1]);
+
+            let u_uninfected_next = (1.0 - delta_v) * out.u_s[t + 1] + delta_v * out.u_r[t + 1];
+            let delta_next = beta * (u_uninfected_next - out.u_i[t + 1]);
+            let m_t = delta_next
+                * (params.pi1 * (a / one_plus_mu) * (it * out.c_i[t])
+                    + params.pi2 * (it * out.n_i[t]));
+            out.m_marginal[t] = m_t;
+
+            let ns_opt = solve_susceptible_labor(a, theta, gam, m_t);
+            let cs_opt = (a * ns_opt + gam) / one_plus_mu;
+            if cs_opt <= 0.0 || !cs_opt.is_finite() {
+                return Err(EpidemicError::NonFiniteValue {
+                    context: "ert_macro::forward_backward_sweep (backward optimal consumption)",
+                });
+            }
+            let tau_opt = (params.pi1 * cs_opt * (it * out.c_i[t])
+                + params.pi2 * ns_opt * (it * out.n_i[t])
+                + params.pi3 * it)
+                .clamp(0.0, 1.0);
+
+            out.u_s[t] = params.flow_utility(cs_opt, ns_opt)
+                + beta * ((1.0 - tau_opt) * u_uninfected_next + tau_opt * out.u_i[t + 1]);
+            out.n_s_out[t] = ns_opt;
+        }
     }
 
     Ok(())
@@ -617,6 +694,41 @@ fn anderson_step_flat_into(
     true
 }
 
+/// Reusable workspace for zero-allocation repeated ERT (2021) containment equilibria solves
+/// (e.g., policy grid search and golden-section refinement).
+struct ErtWorkspace {
+    sweep: SweepState,
+    cand_sweep: SweepState,
+    z: Vec<f64>,
+    f_curr: Vec<f64>,
+    cand_f: Vec<f64>,
+    cand_z: Vec<f64>,
+    zero_gamma: Vec<f64>,
+    dz_flat: Vec<f64>,
+    df_flat: Vec<f64>,
+    gram_buf: Vec<f64>,
+    rhs_buf: Vec<f64>,
+}
+
+impl ErtWorkspace {
+    fn new(horizon: usize, max_dim: usize, anderson_memory: usize) -> Self {
+        let m_cap = anderson_memory.max(1);
+        Self {
+            sweep: SweepState::with_horizon(horizon),
+            cand_sweep: SweepState::with_horizon(horizon),
+            z: vec![0.0_f64; max_dim],
+            f_curr: vec![0.0_f64; max_dim],
+            cand_f: vec![0.0_f64; max_dim],
+            cand_z: vec![0.0_f64; max_dim],
+            zero_gamma: vec![0.0_f64; horizon],
+            dz_flat: vec![0.0_f64; anderson_memory * max_dim],
+            df_flat: vec![0.0_f64; anderson_memory * max_dim],
+            gram_buf: vec![0.0_f64; m_cap * m_cap],
+            rhs_buf: vec![0.0_f64; m_cap],
+        }
+    }
+}
+
 /// Solves the laissez-faire ($\mu_t \equiv 0$) Eichenbaum-Rebelo-Trabandt (2021) decentralized
 /// behavioral equilibrium over `params.horizon` weeks.
 pub fn solve_ert_equilibrium(
@@ -628,12 +740,13 @@ pub fn solve_ert_equilibrium(
     solve_ert_containment(params, &zero_mu, config)
 }
 
-/// Solves the decentralized ERT (2021) equilibrium under a given containment consumption tax
-/// path `mu_path` (length `params.horizon`) with balanced-budget lump-sum transfers $\Gamma_t$.
-pub fn solve_ert_containment(
+/// Solves the decentralized ERT (2021) equilibrium using reusable `ws` without allocating
+/// any solver scratch vectors inside the outer policy-optimization loop.
+fn solve_ert_containment_with_workspace(
     params: &ErtParams,
     mu_path: &[f64],
     config: &ErtSolverConfig,
+    ws: &mut ErtWorkspace,
 ) -> Result<ErtEquilibrium> {
     params.validate()?;
     config.validate()?;
@@ -659,19 +772,30 @@ pub fn solve_ert_containment(
     let a = params.productivity_a;
     let theta = params.theta;
 
+    if ws.z.len() < dim {
+        ws.z.resize(dim, 0.0);
+        ws.f_curr.resize(dim, 0.0);
+        ws.cand_f.resize(dim, 0.0);
+        ws.cand_z.resize(dim, 0.0);
+    }
+    let m_cap = config.anderson_memory;
+    if ws.dz_flat.len() < m_cap * dim {
+        ws.dz_flat.resize(m_cap * dim, 0.0);
+        ws.df_flat.resize(m_cap * dim, 0.0);
+    }
+
     // Exact tax-distorted steady-state initialization.
-    let mut z = vec![0.0_f64; dim];
     for t in 0..h {
         let mu = mu_path[t];
         let n0 = 1.0 / (theta * (1.0 + mu)).sqrt();
-        z[t] = n0;
+        ws.z[t] = n0;
         if has_tax {
-            z[h + t] = mu * a * n0;
+            ws.z[h + t] = mu * a * n0;
         }
     }
 
-    let zero_gamma = vec![0.0_f64; h];
     let c_scale = params.steady_state_consumption().max(1.0);
+    let zero_gamma = &ws.zero_gamma;
     let eval_operator_into =
         |z_vec: &[f64], sw: &mut SweepState, f_out: &mut [f64]| -> Result<f64> {
             let n_in = &z_vec[0..h];
@@ -680,7 +804,7 @@ pub fn solve_ert_containment(
             } else {
                 &zero_gamma[..]
             };
-            forward_backward_sweep_into(params, mu_path, n_in, g_in, sw)?;
+            forward_backward_sweep_into(params, mu_path, has_tax, n_in, g_in, sw)?;
             let mut res_inf = 0.0_f64;
             for t in 0..h {
                 let diff_n = sw.n_s_out[t] - z_vec[t];
@@ -697,22 +821,10 @@ pub fn solve_ert_containment(
             Ok(res_inf)
         };
 
-    let mut sweep = SweepState::with_horizon(h);
-    let mut cand_sweep = SweepState::with_horizon(h);
-    let mut f_curr = vec![0.0_f64; dim];
-    let mut cand_f = vec![0.0_f64; dim];
-    let mut cand_z = vec![0.0_f64; dim];
+    let mut res_inf = eval_operator_into(&ws.z[..dim], &mut ws.sweep, &mut ws.f_curr[..dim])?;
 
-    let mut res_inf = eval_operator_into(&z, &mut sweep, &mut f_curr)?;
-
-    let m_cap = config.anderson_memory;
-    let mut dz_flat = vec![0.0_f64; m_cap * dim];
-    let mut df_flat = vec![0.0_f64; m_cap * dim];
     let mut hist_len = 0_usize;
     let mut ring_pos = 0_usize;
-    let mut gram_buf = vec![0.0_f64; m_cap.max(1) * m_cap.max(1)];
-    let mut rhs_buf = vec![0.0_f64; m_cap.max(1)];
-
     let mut iterations = 0_usize;
 
     while res_inf > config.tol && iterations < config.max_iter {
@@ -721,37 +833,39 @@ pub fn solve_ert_containment(
         let mut accepted = false;
         if m_cap > 0 && hist_len > 0 {
             let ok = anderson_step_flat_into(
-                &z,
-                &f_curr,
-                &dz_flat,
-                &df_flat,
+                &ws.z[..dim],
+                &ws.f_curr[..dim],
+                &ws.dz_flat[..m_cap * dim],
+                &ws.df_flat[..m_cap * dim],
                 hist_len,
                 dim,
                 config.damping,
-                &mut gram_buf,
-                &mut rhs_buf,
-                &mut cand_z,
+                &mut ws.gram_buf,
+                &mut ws.rhs_buf,
+                &mut ws.cand_z[..dim],
             );
             if ok {
-                for v in &mut cand_z {
+                for v in &mut ws.cand_z[..dim] {
                     if *v < 0.0 {
                         *v = 0.0;
                     }
                 }
-                if let Ok(cand_res) = eval_operator_into(&cand_z, &mut cand_sweep, &mut cand_f) {
+                if let Ok(cand_res) =
+                    eval_operator_into(&ws.cand_z[..dim], &mut ws.cand_sweep, &mut ws.cand_f[..dim])
+                {
                     if cand_res.is_finite() && cand_res <= 10.0 * res_inf.max(config.tol) {
                         let slot = ring_pos * dim..(ring_pos + 1) * dim;
                         for (k, idx) in slot.enumerate() {
-                            dz_flat[idx] = cand_z[k] - z[k];
-                            df_flat[idx] = cand_f[k] - f_curr[k];
+                            ws.dz_flat[idx] = ws.cand_z[k] - ws.z[k];
+                            ws.df_flat[idx] = ws.cand_f[k] - ws.f_curr[k];
                         }
                         ring_pos = (ring_pos + 1) % m_cap;
                         if hist_len < m_cap {
                             hist_len += 1;
                         }
-                        std::mem::swap(&mut z, &mut cand_z);
-                        std::mem::swap(&mut sweep, &mut cand_sweep);
-                        std::mem::swap(&mut f_curr, &mut cand_f);
+                        std::mem::swap(&mut ws.z, &mut ws.cand_z);
+                        std::mem::swap(&mut ws.sweep, &mut ws.cand_sweep);
+                        std::mem::swap(&mut ws.f_curr, &mut ws.cand_f);
                         res_inf = cand_res;
                         accepted = true;
                     }
@@ -761,23 +875,24 @@ pub fn solve_ert_containment(
 
         if !accepted {
             for k in 0..dim {
-                cand_z[k] = (z[k] + config.damping * f_curr[k]).max(0.0);
+                ws.cand_z[k] = (ws.z[k] + config.damping * ws.f_curr[k]).max(0.0);
             }
-            let next_res = eval_operator_into(&cand_z, &mut cand_sweep, &mut cand_f)?;
+            let next_res =
+                eval_operator_into(&ws.cand_z[..dim], &mut ws.cand_sweep, &mut ws.cand_f[..dim])?;
             if m_cap > 0 {
                 let slot = ring_pos * dim..(ring_pos + 1) * dim;
                 for (k, idx) in slot.enumerate() {
-                    dz_flat[idx] = cand_z[k] - z[k];
-                    df_flat[idx] = cand_f[k] - f_curr[k];
+                    ws.dz_flat[idx] = ws.cand_z[k] - ws.z[k];
+                    ws.df_flat[idx] = ws.cand_f[k] - ws.f_curr[k];
                 }
                 ring_pos = (ring_pos + 1) % m_cap;
                 if hist_len < m_cap {
                     hist_len += 1;
                 }
             }
-            std::mem::swap(&mut z, &mut cand_z);
-            std::mem::swap(&mut sweep, &mut cand_sweep);
-            std::mem::swap(&mut f_curr, &mut cand_f);
+            std::mem::swap(&mut ws.z, &mut ws.cand_z);
+            std::mem::swap(&mut ws.sweep, &mut ws.cand_sweep);
+            std::mem::swap(&mut ws.f_curr, &mut ws.cand_f);
             res_inf = next_res;
         }
     }
@@ -789,6 +904,8 @@ pub fn solve_ert_containment(
             residual: res_inf,
         });
     }
+
+    let sweep = &ws.sweep;
 
     // Independent verification of Euler/FOC, budget, and population conservation residuals.
     let mut max_euler_residual = 0.0_f64;
@@ -861,22 +978,22 @@ pub fn solve_ert_containment(
     let final_deaths = sweep.d[h];
 
     Ok(ErtEquilibrium {
-        s: sweep.s,
-        i: sweep.i,
-        r: sweep.r,
-        d: sweep.d,
-        new_infections: sweep.new_inf,
-        tau: sweep.tau,
-        c_s: sweep.c_s,
-        n_s: sweep.n_s_in,
-        c_i: sweep.c_i,
-        n_i: sweep.n_i,
-        c_r: sweep.c_r,
-        n_r: sweep.n_r,
-        u_s: sweep.u_s,
-        u_i: sweep.u_i,
-        u_r: sweep.u_r,
-        transfer: sweep.gamma_in,
+        s: sweep.s.clone(),
+        i: sweep.i.clone(),
+        r: sweep.r.clone(),
+        d: sweep.d.clone(),
+        new_infections: sweep.new_inf.clone(),
+        tau: sweep.tau.clone(),
+        c_s: sweep.c_s.clone(),
+        n_s: sweep.n_s_in.clone(),
+        c_i: sweep.c_i.clone(),
+        n_i: sweep.n_i.clone(),
+        c_r: sweep.c_r.clone(),
+        n_r: sweep.n_r.clone(),
+        u_s: sweep.u_s.clone(),
+        u_i: sweep.u_i.clone(),
+        u_r: sweep.u_r.clone(),
+        transfer: sweep.gamma_in.clone(),
         agg_consumption,
         agg_hours,
         agg_output,
@@ -893,6 +1010,22 @@ pub fn solve_ert_containment(
     })
 }
 
+/// Solves the decentralized ERT (2021) equilibrium under a given containment consumption tax
+/// path `mu_path` (length `params.horizon`) with balanced-budget lump-sum transfers $\Gamma_t$.
+pub fn solve_ert_containment(
+    params: &ErtParams,
+    mu_path: &[f64],
+    config: &ErtSolverConfig,
+) -> Result<ErtEquilibrium> {
+    params.validate()?;
+    config.validate()?;
+    let h = params.horizon;
+    let has_tax = mu_path.iter().any(|&mu| mu > 0.0);
+    let dim = if has_tax { 2 * h } else { h };
+    let mut ws = ErtWorkspace::new(h, dim, config.anderson_memory);
+    solve_ert_containment_with_workspace(params, mu_path, config, &mut ws)
+}
+
 /// Simulates the non-behavioral pre-precaution SIR macroeconomic counterfactual
 /// (ERT 2021, Section 3.1) where susceptible agents hold labor fixed at $n_{ss} = \theta^{-1/2}$
 /// and ignore private infection risk.
@@ -906,7 +1039,7 @@ pub fn simulate_ert_fixed_behavior(params: &ErtParams) -> Result<ErtEquilibrium>
     let fixed_ns = vec![n_ss; h];
 
     let mut sweep = SweepState::with_horizon(h);
-    forward_backward_sweep_into(params, &zero_mu, &fixed_ns, &zero_gamma, &mut sweep)?;
+    forward_backward_sweep_into(params, &zero_mu, false, &fixed_ns, &zero_gamma, &mut sweep)?;
     let a = params.productivity_a;
     let beta = params.beta;
     let delta_v = params.vaccine_arrival_prob;
@@ -1014,12 +1147,16 @@ pub fn optimize_ert_proportional_containment_parallel(
 
     let lf = solve_ert_equilibrium(params, solver_config)?;
     let h = params.horizon;
-    let eval_alpha = |alpha: f64| -> Result<ErtEquilibrium> {
+    let mut gs_ws = ErtWorkspace::new(h, 2 * h, solver_config.anderson_memory);
+    let mut gs_mu = vec![0.0_f64; h];
+    let mut eval_alpha = |alpha: f64| -> Result<ErtEquilibrium> {
         if alpha <= 0.0 {
             return Ok(lf.clone());
         }
-        let mu: Vec<f64> = (0..h).map(|t| (alpha * lf.i[t]).max(0.0)).collect();
-        solve_ert_containment(params, &mu, solver_config)
+        for t in 0..h {
+            gs_mu[t] = (alpha * lf.i[t]).max(0.0);
+        }
+        solve_ert_containment_with_workspace(params, &gs_mu, solver_config, &mut gs_ws)
     };
 
     let n_grid_evals = grid_points - 1;
@@ -1044,13 +1181,19 @@ pub fn optimize_ert_proportional_containment_parallel(
 
             scope.spawn(move || {
                 let mut mu = vec![0.0_f64; h];
+                let mut thread_ws = ErtWorkspace::new(h, 2 * h, solver_config.anderson_memory);
                 for (offset, out_eq) in slot.iter_mut().enumerate() {
                     let k = gs + offset + 1;
                     let alpha = max_slope * (k as f64) / ((grid_points - 1) as f64);
                     for t in 0..h {
                         mu[t] = (alpha * lf_ref.i[t]).max(0.0);
                     }
-                    if let Ok(eq) = solve_ert_containment(params, &mu, solver_config) {
+                    if let Ok(eq) = solve_ert_containment_with_workspace(
+                        params,
+                        &mu,
+                        solver_config,
+                        &mut thread_ws,
+                    ) {
                         *out_eq = Some(eq);
                     }
                 }

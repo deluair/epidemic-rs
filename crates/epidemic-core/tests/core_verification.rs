@@ -1114,3 +1114,136 @@ fn test_econometric_inference_standard_errors_and_diagnostics() {
     let json_parsed = JsonValue::parse_str(&json_str).unwrap();
     assert_eq!(json_parsed, json_orig);
 }
+
+#[test]
+fn test_pass2_blocked_kernels_and_reff_parity() {
+    use epidemic_core::compartmental::QuantileSummary;
+
+    // 1. Blocked 4x4 register-tiled GEMM parity across odd/boundary dimensions
+    for &n in &[65_usize, 127, 128, 133] {
+        let a = Matrix::from_fn(n, n, |i, j| ((i * 19 + j * 13 + 7) as f64 * 0.03).sin()).unwrap();
+        let b = Matrix::from_fn(n, n, |i, j| ((i * 11 + j * 29 + 3) as f64 * 0.02).cos()).unwrap();
+        let c = a.matmul(&b).unwrap();
+        let ad = a.as_slice();
+        let bd = b.as_slice();
+        let cd = c.as_slice();
+        for &i in &[0_usize, 1, 3, n / 2, n - 2, n - 1] {
+            for &j in &[0_usize, 1, 3, n / 2, n - 2, n - 1] {
+                let mut ref_val = 0.0_f64;
+                for k in 0..n {
+                    ref_val += ad[i * n + k] * bd[k * n + j];
+                }
+                assert!(
+                    (cd[i * n + j] - ref_val).abs() < 1e-11,
+                    "matmul mismatch n={n} ({i},{j}): got {} ref {}",
+                    cd[i * n + j],
+                    ref_val
+                );
+            }
+        }
+    }
+
+    // 2. Blocked LU & Compact-WY QR regression tests (catches trailing submatrix stride bounds)
+    for &n in &[96_usize, 128, 130] {
+        let a = Matrix::from_fn(n, n, |i, j| {
+            ((i * 31 + j * 17) as f64 * 0.01).sin() + if i == j { 10.0 } else { 0.0 }
+        })
+        .unwrap();
+        let rhs: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.17).cos()).collect();
+        let lu = LuDecomposition::factorize(&a).unwrap();
+        let x = lu.solve(&rhs).unwrap();
+        let ax = a.matvec(&x).unwrap();
+        let max_res = ax
+            .iter()
+            .zip(rhs.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_res < 1e-11, "blocked LU residual n={n}: {max_res}");
+    }
+
+    let (m_qr, n_qr) = (140_usize, 96_usize);
+    let a_qr = Matrix::from_fn(m_qr, n_qr, |i, j| {
+        ((i * 23 + j * 37) as f64 * 0.05).sin() + if i == j { 8.0 } else { 0.0 }
+    })
+    .unwrap();
+    let x_true: Vec<f64> = (0..n_qr).map(|j| ((j + 1) as f64 * 0.13).sin()).collect();
+    let b_qr = a_qr.matvec(&x_true).unwrap();
+    let x_hat = solve_least_squares(&a_qr, &b_qr).unwrap();
+    let qr_err = x_hat
+        .iter()
+        .zip(x_true.iter())
+        .map(|(u, v)| (u - v).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(qr_err < 1e-11, "blocked QR error: {qr_err}");
+
+    // 3. In-place QuantileSummary vs WelfordStats + quantile_sorted
+    let mut vals: Vec<f64> = (0..500)
+        .map(|i| ((i * 7919) % 500) as f64 * 0.013 + (i as f64 * 0.1).sin())
+        .collect();
+    let mut welford = WelfordStats::new();
+    for &x in &vals {
+        welford.push(x).unwrap();
+    }
+    let mut sorted = vals.clone();
+    sorted.sort_by(f64::total_cmp);
+    let qs = QuantileSummary::from_samples_in_place(&mut vals).unwrap();
+    assert!((qs.mean - welford.mean().unwrap()).abs() < 1e-12);
+    assert!((qs.sd - welford.sample_std().unwrap()).abs() < 1e-12);
+    assert!((qs.q025 - quantile_sorted(&sorted, 0.025).unwrap()).abs() == 0.0);
+    assert!((qs.q50 - quantile_sorted(&sorted, 0.50).unwrap()).abs() == 0.0);
+    assert!((qs.q975 - quantile_sorted(&sorted, 0.975).unwrap()).abs() == 0.0);
+
+    // 4. Symmetric Rayleigh-quotient + quadratic predictor Reff(t) vs exact NGM spectral radius
+    let (params_fixed, y0, _) = make_canonical_16_seirv(2.5);
+    let mut params_living = params_fixed.clone();
+    params_living.contact_scaling = ContactScaling::LivingPopulation;
+    let t_eval: Vec<f64> = (0..=365).map(|d| d as f64).collect();
+    let det_unc = UncertaintySpec {
+        num_trajectories: 1,
+        seed: 7,
+        num_threads: 1,
+        transmissibility_log_sd: 0.0,
+        sigma_log_sd: 0.0,
+        gamma_log_sd: 0.0,
+        ifr_log_sd: 0.0,
+        ve_s_sd: 0.0,
+    };
+    let ode_cfg = Rk45Config::default();
+
+    for (label, params) in [("fixed", &params_fixed), ("living", &params_living)] {
+        let model = AgeSeirvModel::new(params.clone()).unwrap();
+        let sol = solve_rk45(&model, (0.0, 365.0), &y0, Some(&t_eval), &ode_cfg, false).unwrap();
+        let ens = run_seirv_ensemble(params, &y0, &t_eval, &det_unc, &ode_cfg).unwrap();
+        let mut max_diff = 0.0_f64;
+        for (k, state) in sol.y.iter().enumerate() {
+            if k % 5 != 0 && k != 365 {
+                continue;
+            }
+            let s_vec: Vec<f64> = (0..16).map(|a| state[a * 8]).collect();
+            let v_vec: Vec<f64> = (0..16).map(|a| state[a * 8 + 1]).collect();
+            let exact_rho = if matches!(params.contact_scaling, ContactScaling::LivingPopulation) {
+                let mut adj_p = params.clone();
+                for a in 0..16 {
+                    let live =
+                        (params.population[a] - state[a * 8 + 7]).max(1e-12 * params.population[a]);
+                    adj_p.population[a] = live;
+                }
+                age_seirv_ngm(&adj_p, &s_vec, &v_vec)
+                    .unwrap()
+                    .spectral_radius
+            } else {
+                age_seirv_ngm(params, &s_vec, &v_vec)
+                    .unwrap()
+                    .spectral_radius
+            };
+            let diff = (ens.effective_r[k].mean - exact_rho).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+        assert!(
+            max_diff < 1e-11,
+            "symmetric Rayleigh Reff mismatch ({label}): max_diff={max_diff}"
+        );
+    }
+}

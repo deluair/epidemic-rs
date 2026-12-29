@@ -1,10 +1,11 @@
 {
   "engine": "python_numpy_scipy",
+  "scale_ms_median": 38773.69591200841,
   "parity_oracle": {
     "engine": "python_numpy_scipy",
     "input_schema": "incidence_series",
-    "elapsed_ms": 1754.91467298707,
-    "peak_rss_mb": 108.0703125,
+    "elapsed_ms": 1720.6939720199443,
+    "peak_rss_mb": 108.00390625,
     "sir_rk45": {
       "r0": 2.4999999999999996,
       "analytical_s_inf": 107340.57323027929,
@@ -2060,21 +2061,22 @@
       "epiestim_days": 150,
       "ert_horizon_weeks": 250
     },
-    "cold_ms": 1988.64926098031,
-    "median_ms": 1452.0129489828832,
-    "min_ms": 1431.125114992028,
-    "max_ms": 3138.2224039989524,
+    "cold_ms": 1494.2937260202598,
+    "median_ms": 1626.602422009455,
+    "scale_ms_median": 1626.602422009455,
+    "min_ms": 1433.953833009582,
+    "max_ms": 3042.1220539719798,
     "runs_ms": [
-      1452.0129489828832,
-      1431.125114992028,
-      3138.2224039989524
+      1626.602422009455,
+      1433.953833009582,
+      3042.1220539719798
     ],
-    "peak_rss_mb": 266.25390625,
+    "peak_rss_mb": 266.49609375,
     "stage_timings_ms": {
-      "seirv_ensemble_median_ms": 1411.4156260038726,
-      "epiestim_median_ms": 15.859001985518262,
-      "ert_macro_median_ms": 24.73703899886459,
-      "seirv_trajectories_per_sec": 141.70170452643922
+      "seirv_ensemble_median_ms": 1586.1528730019927,
+      "epiestim_median_ms": 15.711975982412696,
+      "ert_macro_median_ms": 24.73616201314144,
+      "seirv_trajectories_per_sec": 126.09125097852326
     },
     "estimates": {
       "ngm_r0": 2.5000000000000004,
@@ -2105,20 +2107,21 @@
       "ert_horizon_weeks": 250
     },
     "cold_ms": null,
-    "median_ms": 46633.299521985464,
-    "min_ms": 43401.60067900433,
-    "max_ms": 47043.06526199798,
+    "median_ms": 38773.69591200841,
+    "scale_ms_median": 38773.69591200841,
+    "min_ms": 32666.30058697774,
+    "max_ms": 52042.578047985444,
     "runs_ms": [
-      46633.299521985464,
-      43401.60067900433,
-      47043.06526199798
+      52042.578047985444,
+      32666.30058697774,
+      38773.69591200841
     ],
-    "peak_rss_mb": 661.4296875,
+    "peak_rss_mb": 656.453125,
     "stage_timings_ms": {
-      "seirv_ensemble_median_ms": 46591.71844902448,
-      "epiestim_median_ms": 17.040363018168136,
-      "ert_macro_median_ms": 24.758216983173043,
-      "seirv_trajectories_per_sec": 107.31520893504815
+      "seirv_ensemble_median_ms": 38730.0223899947,
+      "epiestim_median_ms": 17.00816399534233,
+      "ert_macro_median_ms": 24.58748099161312,
+      "seirv_trajectories_per_sec": 129.09881511691748
     },
     "estimates": {
       "ngm_r0": 2.5000000000000004,

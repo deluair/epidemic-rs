@@ -1,78 +1,69 @@
 {
   "rust_binary": "/tmp/rust-econ-fleet/target/release/epidemic",
-  "all_pass": false,
+  "all_pass": true,
   "deterministic_scale_bench_pass": true,
   "parity": {
     "tolerance": 1e-08,
-    "all_pass": false,
+    "all_pass": true,
     "total_checks": 1346,
-    "total_passed": 1345,
+    "total_passed": 1346,
     "groups": {
       "sir_rk45": {
         "checks": 24,
         "passed": 24,
-        "max_abs_diff": 1.877197064459324e-09,
-        "max_rel_diff": 1.695409269926569e-14,
+        "max_abs_diff": 2.459273673593998e-09,
+        "max_rel_diff": 2.2211175706789935e-14,
         "worst_metric": "t=60.I",
-        "worst_effective_err": 1.695409269926569e-14,
+        "worst_effective_err": 2.2211175706789935e-14,
         "failures": []
       },
       "seir_rk45": {
         "checks": 4,
         "passed": 4,
-        "max_abs_diff": 5.820766091346741e-10,
-        "max_rel_diff": 1.7110845571709144e-15,
+        "max_abs_diff": 8.149072527885437e-10,
+        "max_rel_diff": 2.5666268357563695e-15,
         "worst_metric": "final_s",
-        "worst_effective_err": 1.7110845571709144e-15,
+        "worst_effective_err": 2.5666268357563695e-15,
         "failures": []
       },
       "polymod_seirv_ngm": {
         "checks": 75,
         "passed": 75,
-        "max_abs_diff": 2.3283064365386963e-10,
-        "max_rel_diff": 5.081037886915181e-15,
-        "worst_metric": "day=60.cumulative_deaths",
-        "worst_effective_err": 5.081037886915181e-15,
+        "max_abs_diff": 1.4551915228366852e-10,
+        "max_rel_diff": 3.867389789077136e-15,
+        "worst_metric": "day=180.infectious",
+        "worst_effective_err": 3.867389789077136e-15,
         "failures": []
       },
       "epiestim": {
         "checks": 1172,
         "passed": 1172,
-        "max_abs_diff": 5.122274160385132e-09,
-        "max_rel_diff": 7.405132063098563e-12,
-        "worst_metric": "qmle.dispersion_phi",
-        "worst_effective_err": 1.0598633082281594e-11,
+        "max_abs_diff": 1.1641532182693481e-10,
+        "max_rel_diff": 6.439293542825908e-14,
+        "worst_metric": "w[109..115].prob_gt_one",
+        "worst_effective_err": 6.439293542825908e-14,
         "failures": []
       },
       "ert_macro_250w": {
         "checks": 65,
-        "passed": 64,
-        "max_abs_diff": 2.150804094755432e-07,
-        "max_rel_diff": 2.150804094755432e-07,
-        "worst_metric": "tax20_peak_infected",
-        "worst_effective_err": 2.150804094755432e-07,
-        "failures": [
-          {
-            "metric": "tax20_peak_infected",
-            "rust": 0.05068904972927188,
-            "python": 0.050689264809681354,
-            "abs_diff": 2.150804094755432e-07,
-            "rel_diff": 2.150804094755432e-07,
-            "mode": "abs"
-          }
-        ]
+        "passed": 65,
+        "max_abs_diff": 4.240519047016278e-11,
+        "max_rel_diff": 2.169965066426408e-13,
+        "worst_metric": "trough_consumption_pct",
+        "worst_effective_err": 2.589928271845565e-12,
+        "failures": []
       },
       "vaccine_opt": {
         "checks": 6,
         "passed": 6,
-        "max_abs_diff": 1.2732925824820995e-11,
-        "max_rel_diff": 2.1407073521351295e-15,
-        "worst_metric": "deaths_no_vaccine",
-        "worst_effective_err": 2.1407073521351295e-15,
+        "max_abs_diff": 1.0231815394945443e-12,
+        "max_rel_diff": 1.0302251739272504e-15,
+        "worst_metric": "deaths_oldest_first",
+        "worst_effective_err": 1.0302251739272504e-15,
         "failures": []
       }
     },
-    "vaccine_opt_doses_max_rel_diff": 7.290299019240871e-15
+    "vaccine_opt_doses_max_rel_diff": 0.0
   },
   "benchmarks": {
     "parity": {
@@ -85,49 +76,49 @@
         "ert_horizon_weeks": 250
       },
       "rust_threads": 16,
-      "rust_cold_ms": 52.278078,
-      "rust_median_ms": 53.657747,
-      "python_median_ms": 1574.0449700097088,
-      "python_peak_rss_mb": 258.46484375,
-      "overall_speedup_x": 29.33490610423335,
+      "rust_cold_ms": 28.278945999999998,
+      "rust_median_ms": 27.669373,
+      "python_median_ms": 1454.2276359861717,
+      "python_peak_rss_mb": 264.640625,
+      "overall_speedup_x": 52.557303556758285,
       "stage_speedup_x": {
-        "seirv_ensemble": 33.92057338007639,
-        "epiestim": 1.782537462620781,
-        "ert_macro": 52.91005876871345
+        "seirv_ensemble": 52.35201803705866,
+        "epiestim": 28.243965624478545,
+        "ert_macro": 117.2169581097378
       },
       "stage_timings_ms": {
         "rust": {
-          "cold_seirv_ms": 43.372763,
-          "cold_epiestim_ms": 8.354247,
-          "cold_ert_ms": 0.550778,
-          "seirv_ensemble_median_ms": 45.236383,
-          "epiestim_median_ms": 8.302230000000002,
-          "ert_macro_median_ms": 0.467972,
-          "seirv_trajectories_per_sec": 4421.219972427946
+          "cold_seirv_ms": 27.438553000000002,
+          "cold_epiestim_ms": 0.549921,
+          "cold_ert_ms": 0.290289,
+          "seirv_ensemble_median_ms": 26.981535,
+          "epiestim_median_ms": 0.637225,
+          "ert_macro_median_ms": 0.205201,
+          "seirv_trajectories_per_sec": 7412.4767178739085
         },
         "python": {
-          "seirv_ensemble_median_ms": 1534.44404900074,
-          "epiestim_median_ms": 14.79903599829413,
-          "ert_macro_median_ms": 24.76042602211237,
-          "seirv_trajectories_per_sec": 130.3403666821504
+          "seirv_ensemble_median_ms": 1412.5378069875296,
+          "epiestim_median_ms": 17.997760995058343,
+          "ert_macro_median_ms": 24.053037021076307,
+          "seirv_trajectories_per_sec": 141.58913057805728
         }
       },
       "deterministic_bench_diffs": {
-        "ngm_r0_abs_diff": 8.881784197001252e-16,
-        "epiestim_last_rt_mean_abs_diff": 3.6193270602780103e-14,
-        "ert_peak_infected_abs_diff": 1.8735013540549517e-15,
-        "ert_final_deaths_abs_diff": 2.5587171270657905e-17,
-        "ert_trough_consumption_pct_abs_diff": 2.7924329515371937e-12,
-        "ert_welfare_w0_rel_diff": 0.0
+        "ngm_r0_abs_diff": 0.0,
+        "epiestim_last_rt_mean_abs_diff": 2.220446049250313e-15,
+        "ert_peak_infected_abs_diff": 1.5404344466674047e-15,
+        "ert_final_deaths_abs_diff": 2.0816681711721685e-17,
+        "ert_trough_consumption_pct_abs_diff": 2.589928271845565e-12,
+        "ert_welfare_w0_rel_diff": 4.3933090188222633e-16
       },
       "monte_carlo_ensemble_comparison": {
         "note": "Independent PRNGs (Rust Xoshiro256++ vs NumPy PCG64) with identical distributions",
-        "rust_ar_mean": 0.8035257193874656,
-        "python_ar_mean": 0.8046703373278291,
-        "ar_mean_abs_diff": 0.0011446179403634682,
-        "rust_deaths_mean": 5977.650551397127,
-        "python_deaths_mean": 6032.200364596988,
-        "deaths_mean_rel_diff": 0.009125627657694282
+        "rust_ar_mean": 0.803525719387466,
+        "python_ar_mean": 0.8046703373278288,
+        "ar_mean_abs_diff": 0.001144617940362802,
+        "rust_deaths_mean": 5977.650551397128,
+        "python_deaths_mean": 6032.200364596984,
+        "deaths_mean_rel_diff": 0.009125627657693518
       }
     },
     "scale": {
@@ -140,49 +131,49 @@
         "ert_horizon_weeks": 250
       },
       "rust_threads": 16,
-      "rust_cold_ms": 1138.67165,
-      "rust_median_ms": 1104.622057,
-      "python_median_ms": 49500.38835799205,
-      "python_peak_rss_mb": 653.58984375,
-      "overall_speedup_x": 44.81205860801678,
+      "rust_cold_ms": 643.051149,
+      "rust_median_ms": 659.27903,
+      "python_median_ms": 35559.246443008306,
+      "python_peak_rss_mb": 617.56640625,
+      "overall_speedup_x": 53.936565285579164,
       "stage_speedup_x": {
-        "seirv_ensemble": 45.92890374281609,
-        "epiestim": 0.7765881244022169,
-        "ert_macro": 85.75469904335814
+        "seirv_ensemble": 53.95996857264065,
+        "epiestim": 22.448577401731733,
+        "ert_macro": 109.51181337437696
       },
       "stage_timings_ms": {
         "rust": {
-          "cold_seirv_ms": 1112.507424,
-          "cold_epiestim_ms": 25.882195,
-          "cold_ert_ms": 0.2816,
-          "seirv_ensemble_median_ms": 1076.8795579999999,
-          "epiestim_median_ms": 27.210908,
-          "ert_macro_median_ms": 0.29325199999999996,
-          "seirv_trajectories_per_sec": 4643.044770286187
+          "cold_seirv_ms": 641.4505350000001,
+          "cold_epiestim_ms": 1.348877,
+          "cold_ert_ms": 0.251307,
+          "seirv_ensemble_median_ms": 658.195666,
+          "epiestim_median_ms": 0.8634139999999999,
+          "ert_macro_median_ms": 0.218566,
+          "seirv_trajectories_per_sec": 7596.525255758825
         },
         "python": {
-          "seirv_ensemble_median_ms": 49459.89756198833,
-          "epiestim_median_ms": 21.13166800700128,
-          "ert_macro_median_ms": 25.147737003862858,
-          "seirv_trajectories_per_sec": 101.09200072105843
+          "seirv_ensemble_median_ms": 35516.21745200828,
+          "epiestim_median_ms": 19.3824160087388,
+          "ert_macro_median_ms": 23.935559001984075,
+          "seirv_trajectories_per_sec": 140.78075760056123
         }
       },
       "deterministic_bench_diffs": {
-        "ngm_r0_abs_diff": 8.881784197001252e-16,
-        "epiestim_last_rt_mean_abs_diff": 1.163513729807164e-13,
-        "ert_peak_infected_abs_diff": 1.8735013540549517e-15,
-        "ert_final_deaths_abs_diff": 2.5587171270657905e-17,
-        "ert_trough_consumption_pct_abs_diff": 2.7924329515371937e-12,
-        "ert_welfare_w0_rel_diff": 0.0
+        "ngm_r0_abs_diff": 0.0,
+        "epiestim_last_rt_mean_abs_diff": 1.2323475573339238e-14,
+        "ert_peak_infected_abs_diff": 1.5404344466674047e-15,
+        "ert_final_deaths_abs_diff": 2.0816681711721685e-17,
+        "ert_trough_consumption_pct_abs_diff": 2.589928271845565e-12,
+        "ert_welfare_w0_rel_diff": 4.3933090188222633e-16
       },
       "monte_carlo_ensemble_comparison": {
         "note": "Independent PRNGs (Rust Xoshiro256++ vs NumPy PCG64) with identical distributions",
-        "rust_ar_mean": 0.8036009479771455,
-        "python_ar_mean": 0.8032776049215574,
-        "ar_mean_abs_diff": 0.00032334305558812115,
-        "rust_deaths_mean": 5971.687487834302,
-        "python_deaths_mean": 5981.734378635649,
-        "deaths_mean_rel_diff": 0.0016824207264385703
+        "rust_ar_mean": 0.8036009479771465,
+        "python_ar_mean": 0.8032776049215572,
+        "ar_mean_abs_diff": 0.0003233430555893424,
+        "rust_deaths_mean": 5971.687487834301,
+        "python_deaths_mean": 5981.734378635646,
+        "deaths_mean_rel_diff": 0.0016824207264384185
       }
     }
   }

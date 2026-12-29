@@ -2,10 +2,12 @@
 //! with multi-core (`std::thread::scope`) parameter-uncertainty ensembles.
 
 use crate::error::{EpidemicError, Result};
-use crate::linalg::{dot_unrolled, neumaier_sum, quantile_sorted, Matrix, WelfordStats};
-use crate::ngm::age_seirv_ngm;
+use crate::linalg::{
+    dot_unrolled, matvec_4row_unrolled, mean_sample_std_unrolled, neumaier_sum, quantile_sorted,
+    Matrix, WelfordStats,
+};
 use crate::ode::{
-    solve_rk45_flat_with_workspace, OdeSolution, OdeSystem, Rk45Config, Rk45Workspace,
+    solve_rk45_observe_with_workspace, OdeSolution, OdeSystem, Rk45Config, Rk45Workspace,
 };
 use crate::rng::Xoshiro256PlusPlus;
 
@@ -792,10 +794,10 @@ impl OdeSystem for AgeSeirvModel {
             });
         }
 
-        // Stack-allocated fast path for A <= 32 (including canonical A = 16) to avoid heap churn.
-        let mut stack_buf = [0.0_f64; 32];
+        // Stack-allocated fast path for A <= 64 (including canonical A = 16) to avoid heap churn.
+        let mut stack_buf = [0.0_f64; 64];
         let mut heap_buf;
-        let eff_i: &mut [f64] = if n <= 32 {
+        let eff_i: &mut [f64] = if n <= 64 {
             &mut stack_buf[..n]
         } else {
             heap_buf = vec![0.0_f64; n];
@@ -1012,38 +1014,104 @@ pub struct QuantileSummary {
     pub q975: f64,
 }
 
+/// Extracts the exact Hyndman-Fan Type 7 quantile at probability `p` from an unsorted
+/// mutable slice `buf` partitioned around `idx = floor(p * (n - 1))` using $O(n)$ Introselect
+/// (`select_nth_unstable_by`), returning bit-for-bit identical results to full sorting.
+#[inline]
+fn select_quantile_in_range(buf: &mut [f64], offset: usize, n: usize, p: f64) -> f64 {
+    let h = p * ((n - 1) as f64);
+    let idx = h.floor() as usize;
+    let frac = h - (idx as f64);
+    let local_idx = idx - offset;
+    let (_, pivot, right) = buf.select_nth_unstable_by(local_idx, f64::total_cmp);
+    let v0 = *pivot;
+    if frac == 0.0 || idx + 1 >= n {
+        return v0;
+    }
+    let v1 = right.iter().copied().min_by(f64::total_cmp).unwrap_or(v0);
+    (1.0 - frac) * v0 + frac * v1
+}
+
 impl QuantileSummary {
-    /// Computes Welford mean/SD and Hyndman-Fan Type 7 quantiles using caller-supplied `sort_buf`
-    /// without allocating when `sort_buf` already has capacity `samples.len()`.
-    pub fn from_samples_with_buf(samples: &[f64], sort_buf: &mut Vec<f64>) -> Result<Self> {
-        if samples.is_empty() {
+    /// Computes finite-checked mean/SD (two-pass 4x-unrolled, zero inner-loop divisions) and exact
+    /// Hyndman-Fan Type 7 quantiles in $O(M)$ linear time **in place** on `samples` via binary-tree
+    /// Introselect partitioning (zero allocations and zero buffer copy).
+    pub fn from_samples_in_place(samples: &mut [f64]) -> Result<Self> {
+        let n = samples.len();
+        if n == 0 {
             return Err(EpidemicError::InvalidParameter {
                 name: "samples",
                 value: 0.0,
                 reason: "QuantileSummary requires at least one sample",
             });
         }
-        let mut stats = WelfordStats::new();
-        for &x in samples {
-            stats.push(x)?;
+        let (mean, sd) = mean_sample_std_unrolled(samples)?;
+        if n <= 32 {
+            samples.sort_by(f64::total_cmp);
+            return Ok(Self {
+                mean,
+                sd,
+                q025: quantile_sorted(samples, 0.025)?,
+                q05: quantile_sorted(samples, 0.05)?,
+                q25: quantile_sorted(samples, 0.25)?,
+                q50: quantile_sorted(samples, 0.50)?,
+                q75: quantile_sorted(samples, 0.75)?,
+                q95: quantile_sorted(samples, 0.95)?,
+                q975: quantile_sorted(samples, 0.975)?,
+            });
         }
-        sort_buf.clear();
-        sort_buf.extend_from_slice(samples);
-        sort_buf.sort_by(f64::total_cmp);
+
+        // Exact O(M) recursive partitioning at the 7 Type-7 quantile indices (q50 -> q25/q75 -> q05/q95 -> q025/q975).
+        let idx50 = (0.50 * ((n - 1) as f64)).floor() as usize;
+        let q50 = select_quantile_in_range(samples, 0, n, 0.50);
+
+        let (left50, right50_with_pivot) = samples.split_at_mut(idx50);
+        let right50 = &mut right50_with_pivot[1..];
+        let right50_off = idx50 + 1;
+
+        let idx25 = (0.25 * ((n - 1) as f64)).floor() as usize;
+        let q25 = select_quantile_in_range(left50, 0, n, 0.25);
+        let left25 = &mut left50[..idx25];
+
+        let idx05 = (0.05 * ((n - 1) as f64)).floor() as usize;
+        let q05 = select_quantile_in_range(left25, 0, n, 0.05);
+        let left05 = &mut left25[..idx05];
+        let q025 = select_quantile_in_range(left05, 0, n, 0.025);
+
+        let idx75 = (0.75 * ((n - 1) as f64)).floor() as usize;
+        let q75 = select_quantile_in_range(right50, right50_off, n, 0.75);
+        let right75 = &mut right50[(idx75 - right50_off + 1)..];
+        let right75_off = idx75 + 1;
+
+        let idx95 = (0.95 * ((n - 1) as f64)).floor() as usize;
+        let q95 = select_quantile_in_range(right75, right75_off, n, 0.95);
+        let right95 = &mut right75[(idx95 - right75_off + 1)..];
+        let right95_off = idx95 + 1;
+        let q975 = select_quantile_in_range(right95, right95_off, n, 0.975);
+
         Ok(Self {
-            mean: stats.mean().unwrap_or(0.0),
-            sd: stats.sample_std().unwrap_or(0.0),
-            q025: quantile_sorted(sort_buf, 0.025)?,
-            q05: quantile_sorted(sort_buf, 0.05)?,
-            q25: quantile_sorted(sort_buf, 0.25)?,
-            q50: quantile_sorted(sort_buf, 0.50)?,
-            q75: quantile_sorted(sort_buf, 0.75)?,
-            q95: quantile_sorted(sort_buf, 0.95)?,
-            q975: quantile_sorted(sort_buf, 0.975)?,
+            mean,
+            sd,
+            q025,
+            q05,
+            q25,
+            q50,
+            q75,
+            q95,
+            q975,
         })
     }
 
-    /// Computes Welford mean/SD and Hyndman-Fan Type 7 quantiles from a non-empty sample.
+    /// Computes Welford/two-pass mean/SD and exact Hyndman-Fan Type 7 quantiles in $O(M)$ linear time
+    /// via binary-tree Introselect partitioning using caller-supplied `sort_buf` without
+    /// allocating when `sort_buf` already has capacity `samples.len()`.
+    pub fn from_samples_with_buf(samples: &[f64], sort_buf: &mut Vec<f64>) -> Result<Self> {
+        sort_buf.clear();
+        sort_buf.extend_from_slice(samples);
+        Self::from_samples_in_place(sort_buf)
+    }
+
+    /// Computes mean/SD and Hyndman-Fan Type 7 quantiles from a non-empty sample.
     pub fn from_samples(samples: &[f64]) -> Result<Self> {
         let mut sort_buf = Vec::with_capacity(samples.len());
         Self::from_samples_with_buf(samples, &mut sort_buf)
@@ -1071,51 +1139,430 @@ pub struct SeirvEnsembleSummary {
     pub total_fev: usize,
 }
 
-/// Reusable per-thread workspace for zero-allocation SEIR-V Monte Carlo trajectory integrations.
+/// Compile-time-specialized 16x16 matrix-vector product (4x4 register-blocked, zero remainder
+/// branches, exact IEEE-754 order matching [`dot_unrolled`]) for canonical POLYMOD contact matrices.
+#[inline]
+fn matvec_16x16_exact(m: &[f64; 256], x: &[f64; 16], y: &mut [f64; 16]) {
+    let mut r = 0_usize;
+    while r < 16 {
+        let base = r * 16;
+        let (mut a00, mut a01, mut a02, mut a03) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut a10, mut a11, mut a12, mut a13) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut a20, mut a21, mut a22, mut a23) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut a30, mut a31, mut a32, mut a33) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let mut c = 0_usize;
+        while c < 16 {
+            let x0 = x[c];
+            let x1 = x[c + 1];
+            let x2 = x[c + 2];
+            let x3 = x[c + 3];
+            let o0 = base + c;
+            let o1 = o0 + 16;
+            let o2 = o1 + 16;
+            let o3 = o2 + 16;
+            a00 += m[o0] * x0;
+            a01 += m[o0 + 1] * x1;
+            a02 += m[o0 + 2] * x2;
+            a03 += m[o0 + 3] * x3;
+            a10 += m[o1] * x0;
+            a11 += m[o1 + 1] * x1;
+            a12 += m[o1 + 2] * x2;
+            a13 += m[o1 + 3] * x3;
+            a20 += m[o2] * x0;
+            a21 += m[o2 + 1] * x1;
+            a22 += m[o2 + 2] * x2;
+            a23 += m[o2 + 3] * x3;
+            a30 += m[o3] * x0;
+            a31 += m[o3 + 1] * x1;
+            a32 += m[o3 + 2] * x2;
+            a33 += m[o3 + 3] * x3;
+            c += 4;
+        }
+        y[r] = (a00 + a01) + (a02 + a03);
+        y[r + 1] = (a10 + a11) + (a12 + a13);
+        y[r + 2] = (a20 + a21) + (a22 + a23);
+        y[r + 3] = (a30 + a31) + (a32 + a33);
+        r += 4;
+    }
+}
+
+/// High-throughput pre-scaled SEIR-V ODE kernel used inside [`SeirvThreadWorkspace`],
+/// precomputing $M_{a,b} = q u_a C_{a,b} / N_b$ (for fixed-population scaling) and derived
+/// per-age constants once per trajectory to eliminate all divisions inside `rhs()`.
+struct FastSeirvOde<'a> {
+    model: &'a AgeSeirvModel,
+    scaled_c_fixed: &'a [f64],
+    q_susc: &'a [f64],
+    ifr_v: &'a [f64],
+    one_minus_ifr: &'a [f64],
+    one_minus_ifr_v: &'a [f64],
+}
+
+impl<'a> OdeSystem for FastSeirvOde<'a> {
+    fn dim(&self) -> usize {
+        self.model.dim()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dydt: &mut [f64]) -> Result<()> {
+        let params = &self.model.params;
+        let n = params.num_groups();
+        let expected = n * SEIRV_COMPARTMENTS_PER_AGE;
+        if y.len() != expected || dydt.len() != expected {
+            return Err(EpidemicError::DimensionMismatch {
+                expected: format!("len == {expected}"),
+                actual: format!("y={}, dydt={}", y.len(), dydt.len()),
+            });
+        }
+
+        let one_minus_ves = 1.0 - params.vaccine_efficacy.ve_susceptibility;
+        let one_minus_vei = 1.0 - params.vaccine_efficacy.ve_infectiousness;
+        let omega_v = params.waning_vaccine;
+        let omega_r = params.waning_recovered;
+        let active_vacc_rates = self.model.active_vacc_rates_at(t);
+        let (y_blocks, _) = y.as_chunks::<SEIRV_COMPARTMENTS_PER_AGE>();
+        let (dy_blocks, _) = dydt.as_chunks_mut::<SEIRV_COMPARTMENTS_PER_AGE>();
+
+        let mut stack_eff = [0.0_f64; 64];
+        let mut stack_lam = [0.0_f64; 64];
+        let mut heap_eff;
+        let mut heap_lam;
+        let (eff_i, lam_vec): (&mut [f64], &mut [f64]) = if n <= 64 {
+            (&mut stack_eff[..n], &mut stack_lam[..n])
+        } else {
+            heap_eff = vec![0.0_f64; n];
+            heap_lam = vec![0.0_f64; n];
+            (&mut heap_eff[..n], &mut heap_lam[..n])
+        };
+
+        let fixed_scaling = matches!(params.contact_scaling, ContactScaling::FixedPopulation);
+        let c_data = params.contact_matrix.as_slice();
+        let sigma_s = params.sigma.as_slice();
+        let gamma_s = params.gamma.as_slice();
+        let ifr_s = params.ifr.as_slice();
+
+        if fixed_scaling && active_vacc_rates.is_none() {
+            // Zero-division, zero-branch fast path with 4-row register-blocked matvec.
+            if n == 16 {
+                if let (Ok(m16), Ok(y16), Ok(dy16)) = (
+                    <&[f64; 256]>::try_from(self.scaled_c_fixed),
+                    <&[[f64; 8]; 16]>::try_from(y_blocks),
+                    <&mut [[f64; 8]; 16]>::try_from(&mut *dy_blocks),
+                ) {
+                    let mut eff16 = [0.0_f64; 16];
+                    let mut lam16 = [0.0_f64; 16];
+                    for (slot, yb) in eff16.iter_mut().zip(y16.iter()) {
+                        *slot = yb[4] + one_minus_vei * yb[5];
+                    }
+                    matvec_16x16_exact(m16, &eff16, &mut lam16);
+                    for a in 0..16 {
+                        let yb = &y16[a];
+                        let dyb = &mut dy16[a];
+                        let lam = lam16[a];
+                        let inf_s = lam * yb[0];
+                        let inf_v = one_minus_ves * lam * yb[1];
+                        let wane_v = omega_v * yb[1];
+                        let wane_r = omega_r * yb[6];
+                        let prog_e = sigma_s[a] * yb[2];
+                        let prog_ev = sigma_s[a] * yb[3];
+                        let rem_i = gamma_s[a] * yb[4];
+                        let rem_iv = gamma_s[a] * yb[5];
+                        dyb[0] = -inf_s + wane_v + wane_r;
+                        dyb[1] = -inf_v - wane_v;
+                        dyb[2] = inf_s - prog_e;
+                        dyb[3] = inf_v - prog_ev;
+                        dyb[4] = prog_e - rem_i;
+                        dyb[5] = prog_ev - rem_iv;
+                        dyb[6] = self.one_minus_ifr[a] * rem_i + self.one_minus_ifr_v[a] * rem_iv
+                            - wane_r;
+                        dyb[7] = ifr_s[a] * rem_i + self.ifr_v[a] * rem_iv;
+                    }
+                    return Ok(());
+                }
+            }
+            for (slot, blk) in eff_i.iter_mut().zip(y_blocks.iter()) {
+                *slot = blk[4] + one_minus_vei * blk[5];
+            }
+            matvec_4row_unrolled(self.scaled_c_fixed, n, eff_i, lam_vec);
+            for (a, (yb, dyb)) in y_blocks
+                .iter()
+                .zip(dy_blocks.iter_mut())
+                .enumerate()
+                .take(n)
+            {
+                let lam = lam_vec[a];
+                let sigma = sigma_s[a];
+                let gamma = gamma_s[a];
+                let ifr = ifr_s[a];
+                let ifr_v = self.ifr_v[a];
+
+                let s = yb[0];
+                let v = yb[1];
+                let e = yb[2];
+                let ev = yb[3];
+                let i = yb[4];
+                let iv = yb[5];
+                let r = yb[6];
+
+                let inf_s = lam * s;
+                let inf_v = one_minus_ves * lam * v;
+                let wane_v = omega_v * v;
+                let wane_r = omega_r * r;
+                let prog_e = sigma * e;
+                let prog_ev = sigma * ev;
+                let rem_i = gamma * i;
+                let rem_iv = gamma * iv;
+
+                dyb[0] = -inf_s + wane_v + wane_r;
+                dyb[1] = -inf_v - wane_v;
+                dyb[2] = inf_s - prog_e;
+                dyb[3] = inf_v - prog_ev;
+                dyb[4] = prog_e - rem_i;
+                dyb[5] = prog_ev - rem_iv;
+                dyb[6] = self.one_minus_ifr[a] * rem_i + self.one_minus_ifr_v[a] * rem_iv - wane_r;
+                dyb[7] = ifr * rem_i + ifr_v * rem_iv;
+            }
+            return Ok(());
+        }
+
+        if fixed_scaling {
+            for (slot, blk) in eff_i.iter_mut().zip(y_blocks.iter()) {
+                *slot = blk[4] + one_minus_vei * blk[5];
+            }
+            matvec_4row_unrolled(self.scaled_c_fixed, n, eff_i, lam_vec);
+        } else {
+            params.effective_infectious_ratios(y, eff_i);
+            matvec_4row_unrolled(c_data, n, eff_i, lam_vec);
+            for (lam_slot, &qs) in lam_vec.iter_mut().zip(self.q_susc.iter()) {
+                *lam_slot *= qs;
+            }
+        }
+
+        for (a, (yb, dyb)) in y_blocks
+            .iter()
+            .zip(dy_blocks.iter_mut())
+            .enumerate()
+            .take(n)
+        {
+            let lam = lam_vec[a];
+            let phi = match active_vacc_rates {
+                Some(rates) => rates[a],
+                None => 0.0,
+            };
+            let sigma = sigma_s[a];
+            let gamma = gamma_s[a];
+            let ifr = ifr_s[a];
+            let ifr_v = self.ifr_v[a];
+
+            let s = yb[0];
+            let v = yb[1];
+            let e = yb[2];
+            let ev = yb[3];
+            let i = yb[4];
+            let iv = yb[5];
+            let r = yb[6];
+
+            let inf_s = lam * s;
+            let inf_v = one_minus_ves * lam * v;
+            let vacc = phi * s;
+            let wane_v = omega_v * v;
+            let wane_r = omega_r * r;
+            let prog_e = sigma * e;
+            let prog_ev = sigma * ev;
+            let rem_i = gamma * i;
+            let rem_iv = gamma * iv;
+
+            dyb[0] = -inf_s - vacc + wane_v + wane_r;
+            dyb[1] = vacc - inf_v - wane_v;
+            dyb[2] = inf_s - prog_e;
+            dyb[3] = inf_v - prog_ev;
+            dyb[4] = prog_e - rem_i;
+            dyb[5] = prog_ev - rem_iv;
+            dyb[6] = self.one_minus_ifr[a] * rem_i + self.one_minus_ifr_v[a] * rem_iv - wane_r;
+            dyb[7] = ifr * rem_i + ifr_v * rem_iv;
+        }
+        Ok(())
+    }
+}
+
+/// Checks demographic reciprocity $N_a C_{a,b} = N_b C_{b,a}$ and, when valid, returns the
+/// explicitly symmetrized matrix $M^{\mathrm{sym}}_{a,b} = \tfrac{1}{2}(C_{a,b}/N_b + C_{b,a}/N_a)$
+/// enabling quadratic-convergence symmetric Rayleigh-quotient $R_{\mathrm{eff}}(t)$ evaluation.
+fn build_symmetric_contact_ratio(params: &AgeSeirvParams) -> Option<Vec<f64>> {
+    let n = params.num_groups();
+    let c = params.contact_matrix.as_slice();
+    let pop = &params.population;
+    let mut max_nc = 0.0_f64;
+    for a in 0..n {
+        for b in 0..n {
+            let nc = pop[a] * c[a * n + b];
+            if nc > max_nc {
+                max_nc = nc;
+            }
+        }
+    }
+    if max_nc <= 0.0 {
+        return None;
+    }
+    let tol = 1e-12 * max_nc;
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let lhs = pop[a] * c[a * n + b];
+            let rhs = pop[b] * c[b * n + a];
+            if (lhs - rhs).abs() > tol {
+                return None;
+            }
+        }
+    }
+    let mut m_sym = vec![0.0_f64; n * n];
+    for a in 0..n {
+        for b in a..n {
+            let val = 0.5 * (c[a * n + b] / pop[b] + c[b * n + a] / pop[a]);
+            m_sym[a * n + b] = val;
+            m_sym[b * n + a] = val;
+        }
+    }
+    Some(m_sym)
+}
+
+/// Reusable per-thread workspace for zero-allocation SEIR-V Monte Carlo trajectory integrations
+/// (fusing ODE observation directly on L1d-hot state slices without storing `nt * dim` trajectories).
 struct SeirvThreadWorkspace {
     model: AgeSeirvModel,
     rk45: Rk45Workspace,
-    y_flat: Vec<f64>,
     s_vec: Vec<f64>,
     v_vec: Vec<f64>,
     eff_i: Vec<f64>,
     inc_terms: Vec<f64>,
     q_susc: Vec<f64>,
+    scaled_c_fixed: Vec<f64>,
+    ifr_v: Vec<f64>,
+    one_minus_ifr: Vec<f64>,
+    one_minus_ifr_v: Vec<f64>,
     c_col_scaled: Vec<f64>,
+    inv_sqrt_gamma: Vec<f64>,
+    sym_beta: Vec<f64>,
     col_denom_ratio: Vec<f64>,
     warm_v: Vec<f64>,
+    prev1_v: Vec<f64>,
+    prev2_v: Vec<f64>,
+    prev3_v: Vec<f64>,
     warm_w: Vec<f64>,
+    v_mul: Vec<f64>,
     row_scale: Vec<f64>,
-    has_warm: bool,
+    k_buf: Vec<f64>,
+    hess_work: Vec<f64>,
+    warm_len: u8,
 }
 
 impl SeirvThreadWorkspace {
-    fn new(base_params: &AgeSeirvParams, nt: usize) -> Result<Self> {
+    fn new(base_params: &AgeSeirvParams) -> Result<Self> {
         let n = base_params.num_groups();
         let dim = n * SEIRV_COMPARTMENTS_PER_AGE;
         Ok(Self {
             model: AgeSeirvModel::new(base_params.clone())?,
             rk45: Rk45Workspace::with_capacity(dim),
-            y_flat: vec![0.0_f64; nt * dim],
             s_vec: vec![0.0_f64; n],
             v_vec: vec![0.0_f64; n],
             eff_i: vec![0.0_f64; n],
             inc_terms: vec![0.0_f64; n],
             q_susc: vec![0.0_f64; n],
+            scaled_c_fixed: vec![0.0_f64; n * n],
+            ifr_v: vec![0.0_f64; n],
+            one_minus_ifr: vec![0.0_f64; n],
+            one_minus_ifr_v: vec![0.0_f64; n],
             c_col_scaled: vec![0.0_f64; n * n],
+            inv_sqrt_gamma: vec![0.0_f64; n],
+            sym_beta: vec![0.0_f64; n],
             col_denom_ratio: vec![1.0_f64; n],
             warm_v: vec![1.0 / (n as f64); n],
+            prev1_v: vec![0.0_f64; n],
+            prev2_v: vec![0.0_f64; n],
+            prev3_v: vec![0.0_f64; n],
             warm_w: vec![0.0_f64; n],
+            v_mul: vec![0.0_f64; n],
             row_scale: vec![0.0_f64; n],
-            has_warm: false,
+            k_buf: vec![0.0_f64; n * n],
+            hess_work: vec![0.0_f64; 2 * n],
+            warm_len: 0,
         })
     }
 }
 
-/// Zero-allocation warm-started Perron spectral radius for $K_S(S(t), V(t))$ using pre-scaled
-/// contiguous contact matrix `c_col_scaled[a * n + b] = C_{a,b} / (N_b * gamma_b)` and optional
-/// living-population ratio `col_denom_ratio[b] = N_b / max(N_b - D_b(t), eps)`, falling back to
-/// exact Francis QR whenever power iteration does not certify residual `< 1e-11`.
+/// Applies quadratic (or linear) warm-start extrapolation from the last 3 converged Perron vectors,
+/// falling back to `prev1_v` or uniform initialization when needed.
+#[inline]
+fn predict_warm_eigenvector(
+    warm_v: &mut [f64],
+    prev1_v: &[f64],
+    prev2_v: &[f64],
+    prev3_v: &[f64],
+    warm_len: u8,
+    use_l2_norm: bool,
+) {
+    let n = warm_v.len();
+    let uniform = if use_l2_norm {
+        1.0 / (n as f64).sqrt()
+    } else {
+        1.0 / (n as f64)
+    };
+    if warm_len == 0 {
+        warm_v.fill(uniform);
+        return;
+    }
+    if warm_len == 1 {
+        warm_v.copy_from_slice(prev1_v);
+        return;
+    }
+    let mut norm = 0.0_f64;
+    if warm_len >= 3 {
+        for a in 0..n {
+            let val = (3.0 * prev1_v[a] - 3.0 * prev2_v[a] + prev3_v[a]).max(0.0);
+            warm_v[a] = val;
+            norm += if use_l2_norm { val * val } else { val };
+        }
+    } else {
+        for a in 0..n {
+            let val = (2.0 * prev1_v[a] - prev2_v[a]).max(0.0);
+            warm_v[a] = val;
+            norm += if use_l2_norm { val * val } else { val };
+        }
+    }
+    if use_l2_norm {
+        norm = norm.sqrt();
+    }
+    if norm > 0.0 && norm.is_finite() {
+        let inv = 1.0 / norm;
+        for v in warm_v.iter_mut() {
+            *v *= inv;
+        }
+    } else {
+        warm_v.copy_from_slice(prev1_v);
+    }
+}
+
+#[inline]
+fn record_warm_eigenvector(
+    warm_v: &[f64],
+    prev1_v: &mut [f64],
+    prev2_v: &mut [f64],
+    prev3_v: &mut [f64],
+    warm_len: &mut u8,
+) {
+    prev3_v.copy_from_slice(prev2_v);
+    prev2_v.copy_from_slice(prev1_v);
+    prev1_v.copy_from_slice(warm_v);
+    if *warm_len < 3 {
+        *warm_len += 1;
+    }
+}
+
+/// Zero-allocation warm-started Perron spectral radius for $K_S(S(t), V(t))$:
+/// - When `sym_m` is `Some` (reciprocal contact matrix $N_a C_{a,b} = N_b C_{b,a}$), evaluates
+///   the exact diagonally similar symmetric matrix $S = \mathrm{diag}(\beta) M^{\mathrm{sym}} \mathrm{diag}(\beta)$
+///   with quadratic warm-start extrapolation, 4-row register-blocked matvec, and quadratic-accuracy
+///   Rayleigh quotient $\rho = x^T S x$ (residual $\|Sx - \rho x\|_2 \le 10^{-8} \max(\rho, 1)$).
+/// - Otherwise uses general power iteration with quadratic extrapolation and 4-row matvec.
+/// - Falls back to in-place Francis double-shift QR (`spectral_radius_in_place`) if not converged.
 #[allow(clippy::too_many_arguments)]
 fn fast_reff_with_fallback_ws(
     params: &AgeSeirvParams,
@@ -1123,105 +1570,166 @@ fn fast_reff_with_fallback_ws(
     v_vec: &[f64],
     q_susc: &[f64],
     c_col_scaled: &[f64],
+    sym_m: Option<&[f64]>,
+    inv_sqrt_gamma: &[f64],
+    sym_beta: &mut [f64],
     col_denom_ratio: &[f64],
     living_scaling: bool,
     warm_v: &mut [f64],
+    prev1_v: &mut [f64],
+    prev2_v: &mut [f64],
+    prev3_v: &mut [f64],
     warm_w: &mut [f64],
+    v_mul: &mut [f64],
     row_scale: &mut [f64],
-    has_warm: &mut bool,
+    k_buf: &mut [f64],
+    hess_work: &mut [f64],
+    warm_len: &mut u8,
 ) -> Result<f64> {
     let n = params.num_groups();
     let eff_v = (1.0 - params.vaccine_efficacy.ve_susceptibility)
         * (1.0 - params.vaccine_efficacy.ve_infectiousness);
 
+    let mut any_active = false;
     for a in 0..n {
-        row_scale[a] = (s_vec[a] + eff_v * v_vec[a]) * q_susc[a];
+        let rs = (s_vec[a] + eff_v * v_vec[a]) * q_susc[a];
+        row_scale[a] = rs;
+        any_active |= rs > 0.0;
+    }
+    if !any_active {
+        *warm_len = 0;
+        return Ok(0.0);
     }
 
-    // Reset warm vector if uninitialized or if any active row lost support (reducible guard).
-    let needs_reset = !*has_warm || (0..n).any(|a| row_scale[a] > 0.0 && warm_v[a] <= 0.0);
-    if needs_reset {
-        let inv_n = 1.0 / (n as f64);
-        warm_v.fill(inv_n);
-    }
-
-    let mut scaled_v_buf = [0.0_f64; 32];
-    let mut heap_scaled_v;
-    let v_mul: &mut [f64] = if n <= 32 {
-        &mut scaled_v_buf[..n]
-    } else {
-        heap_scaled_v = vec![0.0_f64; n];
-        &mut heap_scaled_v[..n]
-    };
-
-    for _ in 0..48 {
-        let v_rhs: &[f64] = if living_scaling {
-            for b in 0..n {
-                v_mul[b] = warm_v[b] * col_denom_ratio[b];
+    if let Some(m_sym) = sym_m {
+        if living_scaling {
+            for a in 0..n {
+                sym_beta[a] = (row_scale[a] * col_denom_ratio[a]).sqrt() * inv_sqrt_gamma[a];
             }
-            v_mul
         } else {
-            warm_v
-        };
-        let mut norm1 = 0.0_f64;
-        for a in 0..n {
-            let rs = row_scale[a];
-            let val = if rs == 0.0 {
-                0.0
-            } else {
-                rs * dot_unrolled(&c_col_scaled[a * n..(a + 1) * n], v_rhs)
-            };
-            warm_w[a] = val;
-            norm1 += val.abs();
-        }
-        if norm1 == 0.0 {
-            *has_warm = false;
-            return Ok(0.0);
-        }
-        let rho = norm1;
-        let inv = 1.0 / norm1;
-        let mut max_res = 0.0_f64;
-        for a in 0..n {
-            let res = (warm_w[a] - rho * warm_v[a]).abs();
-            if res > max_res {
-                max_res = res;
+            for a in 0..n {
+                sym_beta[a] = row_scale[a].sqrt() * inv_sqrt_gamma[a];
             }
-            warm_v[a] = warm_w[a] * inv;
         }
-        if max_res <= 1e-11 * rho.max(1.0) {
-            *has_warm = true;
-            return Ok(rho);
+        predict_warm_eigenvector(warm_v, prev1_v, prev2_v, prev3_v, *warm_len, true);
+        if (0..n).any(|a| sym_beta[a] > 0.0 && warm_v[a] <= 0.0) {
+            warm_v.fill(1.0 / (n as f64).sqrt());
+            *warm_len = 0;
+        }
+
+        for _ in 0..48 {
+            for b in 0..n {
+                v_mul[b] = sym_beta[b] * warm_v[b];
+            }
+            if n == 16 {
+                if let (Ok(m16), Ok(x16), Ok(w16)) = (
+                    <&[f64; 256]>::try_from(m_sym),
+                    <&[f64; 16]>::try_from(&v_mul[..16]),
+                    <&mut [f64; 16]>::try_from(&mut warm_w[..16]),
+                ) {
+                    matvec_16x16_exact(m16, x16, w16);
+                } else {
+                    matvec_4row_unrolled(m_sym, n, v_mul, warm_w);
+                }
+            } else {
+                matvec_4row_unrolled(m_sym, n, v_mul, warm_w);
+            }
+            let mut rho = 0.0_f64;
+            let mut w_norm_sq = 0.0_f64;
+            for a in 0..n {
+                let wa = sym_beta[a] * warm_w[a];
+                warm_w[a] = wa;
+                rho += warm_v[a] * wa;
+                w_norm_sq += wa * wa;
+            }
+            if w_norm_sq == 0.0 {
+                *warm_len = 0;
+                return Ok(0.0);
+            }
+            let mut res_sq = 0.0_f64;
+            let inv_norm = 1.0 / w_norm_sq.sqrt();
+            for a in 0..n {
+                let diff = warm_w[a] - rho * warm_v[a];
+                res_sq += diff * diff;
+                warm_v[a] = warm_w[a] * inv_norm;
+            }
+            let thresh = 1e-8 * rho.max(1.0);
+            if rho > 0.0 && res_sq <= thresh * thresh {
+                record_warm_eigenvector(warm_v, prev1_v, prev2_v, prev3_v, warm_len);
+                return Ok(rho);
+            }
+        }
+    } else {
+        predict_warm_eigenvector(warm_v, prev1_v, prev2_v, prev3_v, *warm_len, false);
+        if (0..n).any(|a| row_scale[a] > 0.0 && warm_v[a] <= 0.0) {
+            warm_v.fill(1.0 / (n as f64));
+            *warm_len = 0;
+        }
+
+        for _ in 0..48 {
+            let v_rhs: &[f64] = if living_scaling {
+                for b in 0..n {
+                    v_mul[b] = warm_v[b] * col_denom_ratio[b];
+                }
+                v_mul
+            } else {
+                warm_v
+            };
+            matvec_4row_unrolled(c_col_scaled, n, v_rhs, warm_w);
+            let mut norm1 = 0.0_f64;
+            for a in 0..n {
+                let val = row_scale[a] * warm_w[a];
+                warm_w[a] = val;
+                norm1 += val.abs();
+            }
+            if norm1 == 0.0 {
+                *warm_len = 0;
+                return Ok(0.0);
+            }
+            let rho = norm1;
+            let inv = 1.0 / norm1;
+            let mut max_res = 0.0_f64;
+            for a in 0..n {
+                let res = (warm_w[a] - rho * warm_v[a]).abs();
+                if res > max_res {
+                    max_res = res;
+                }
+                warm_v[a] = warm_w[a] * inv;
+            }
+            if max_res <= 1e-11 * rho.max(1.0) {
+                record_warm_eigenvector(warm_v, prev1_v, prev2_v, prev3_v, warm_len);
+                return Ok(rho);
+            }
         }
     }
 
+    // Zero-allocation Francis double-shift QR fallback on preallocated k_buf & hess_work.
     if living_scaling {
-        let mut k_buf = vec![0.0_f64; n * n];
-        let mut hess_work = vec![0.0_f64; n];
         for a in 0..n {
             let rs = row_scale[a];
             for b in 0..n {
                 k_buf[a * n + b] = rs * c_col_scaled[a * n + b] * col_denom_ratio[b];
             }
         }
-        *has_warm = false;
-        return crate::linalg::spectral_radius_in_place(&mut k_buf, n, &mut hess_work);
-    }
-
-    let ngm = age_seirv_ngm(params, s_vec, v_vec)?;
-    if let Some(rv) = ngm.right_eigenvector {
-        warm_v.copy_from_slice(&rv);
-        *has_warm = true;
     } else {
-        *has_warm = false;
+        for a in 0..n {
+            let rs = row_scale[a];
+            for b in 0..n {
+                k_buf[a * n + b] = rs * c_col_scaled[a * n + b];
+            }
+        }
     }
-    Ok(ngm.spectral_radius)
+    *warm_len = 0;
+    crate::linalg::spectral_radius_in_place(k_buf, n, hess_work)
 }
 
 /// Runs a single deterministic parameter-uncertainty SEIR-V trajectory `stream_id` directly into
-/// caller-provided contiguous output slices with zero heap allocations.
+/// caller-provided contiguous output slices with zero heap allocations, fusing ODE evaluation
+/// and daily `inc`/`inf`/`deaths`/`Reff` extraction while each state vector stays hot in L1d.
 #[allow(clippy::too_many_arguments)]
 fn run_single_trajectory_into(
     base_params: &AgeSeirvParams,
+    sym_m: Option<&[f64]>,
     total_pop: f64,
     y0: &[f64],
     t_eval: &[f64],
@@ -1293,88 +1801,153 @@ fn run_single_trajectory_into(
     }
 
     let q = ws.model.params.transmissibility;
-    let c_data = ws.model.params.contact_matrix.as_slice();
-    for a in 0..n {
-        ws.q_susc[a] = q * ws.model.params.susceptibility[a];
-        for b in 0..n {
-            ws.c_col_scaled[a * n + b] =
-                c_data[a * n + b] / (ws.model.params.population[b] * ws.model.params.gamma[b]);
-        }
-    }
-    ws.has_warm = false;
-
-    let nt = t_eval.len();
-    let dim = n * SEIRV_COMPARTMENTS_PER_AGE;
-    let t_start = t_eval[0];
-    let t_end = t_eval[nt - 1];
-    let diag = solve_rk45_flat_with_workspace(
-        &ws.model,
-        (t_start, t_end),
-        y0,
-        t_eval,
-        ode_config,
-        &mut ws.rk45,
-        &mut ws.y_flat,
-    )?;
-
+    let one_minus_ved = 1.0 - ws.model.params.vaccine_efficacy.ve_mortality;
     let one_minus_ves = 1.0 - ws.model.params.vaccine_efficacy.ve_susceptibility;
     let one_minus_vei = 1.0 - ws.model.params.vaccine_efficacy.ve_infectiousness;
     let living_scaling = matches!(
         ws.model.params.contact_scaling,
         ContactScaling::LivingPopulation
     );
-    let c_data = ws.model.params.contact_matrix.as_slice();
-
-    for k in 0..nt {
-        let state = &ws.y_flat[k * dim..(k + 1) * dim];
-        let (blocks, _) = state.as_chunks::<SEIRV_COMPARTMENTS_PER_AGE>();
-        let mut inf_sum = 0.0_f64;
-        let mut d_sum = 0.0_f64;
-        for (a, blk) in blocks.iter().enumerate().take(n) {
-            let pop_a = ws.model.params.population[a];
-            ws.s_vec[a] = blk[0];
-            ws.v_vec[a] = blk[1];
-            inf_sum += blk[4] + blk[5];
-            d_sum += blk[7];
-            let denom = if living_scaling {
-                let d_live = (pop_a - blk[7]).max(1e-12 * pop_a);
-                ws.col_denom_ratio[a] = pop_a / d_live;
-                d_live
-            } else {
-                pop_a
-            };
-            ws.eff_i[a] = (blk[4] + one_minus_vei * blk[5]) / denom;
-        }
+    {
+        let c_data = ws.model.params.contact_matrix.as_slice();
         for a in 0..n {
-            let mix = dot_unrolled(&c_data[a * n..(a + 1) * n], &ws.eff_i);
-            let lam_a = ws.q_susc[a] * mix;
-            ws.inc_terms[a] = lam_a * (ws.s_vec[a] + one_minus_ves * ws.v_vec[a]);
+            let qs = q * ws.model.params.susceptibility[a];
+            ws.q_susc[a] = qs;
+            let ifr_a = ws.model.params.ifr[a];
+            let ifr_va = one_minus_ved * ifr_a;
+            ws.ifr_v[a] = ifr_va;
+            ws.one_minus_ifr[a] = 1.0 - ifr_a;
+            ws.one_minus_ifr_v[a] = 1.0 - ifr_va;
+            ws.inv_sqrt_gamma[a] = 1.0 / ws.model.params.gamma[a].sqrt();
+            for b in 0..n {
+                let inv_pop_b = 1.0 / ws.model.params.population[b];
+                let c_ab = c_data[a * n + b];
+                ws.scaled_c_fixed[a * n + b] = qs * c_ab * inv_pop_b;
+                ws.c_col_scaled[a * n + b] = c_ab * inv_pop_b / ws.model.params.gamma[b];
+            }
         }
-        out_inc[k] = neumaier_sum(&ws.inc_terms);
-        out_inf[k] = inf_sum;
-        out_deaths[k] = d_sum;
-        out_reff[k] = fast_reff_with_fallback_ws(
-            &ws.model.params,
-            &ws.s_vec,
-            &ws.v_vec,
-            &ws.q_susc,
-            &ws.c_col_scaled,
-            &ws.col_denom_ratio,
-            living_scaling,
-            &mut ws.warm_v,
-            &mut ws.warm_w,
-            &mut ws.row_scale,
-            &mut ws.has_warm,
-        )?;
     }
+    ws.warm_len = 0;
 
-    let last = &ws.y_flat[(nt - 1) * dim..nt * dim];
-    let mut uninfected = 0.0_f64;
-    for a in 0..n {
-        let base = a * SEIRV_COMPARTMENTS_PER_AGE;
-        uninfected += last[base] + last[base + 1];
-    }
-    let final_attack_rate = ((total_pop - uninfected) / total_pop).clamp(0.0, 1.0);
+    let nt = t_eval.len();
+    let t_start = t_eval[0];
+    let t_end = t_eval[nt - 1];
+
+    let SeirvThreadWorkspace {
+        model,
+        rk45,
+        s_vec,
+        v_vec,
+        eff_i,
+        inc_terms,
+        q_susc,
+        scaled_c_fixed,
+        ifr_v,
+        one_minus_ifr,
+        one_minus_ifr_v,
+        c_col_scaled,
+        inv_sqrt_gamma,
+        sym_beta,
+        col_denom_ratio,
+        warm_v,
+        prev1_v,
+        prev2_v,
+        prev3_v,
+        warm_w,
+        v_mul,
+        row_scale,
+        k_buf,
+        hess_work,
+        warm_len,
+    } = ws;
+
+    let c_data = model.params.contact_matrix.as_slice();
+    let fast_ode = FastSeirvOde {
+        model,
+        scaled_c_fixed,
+        q_susc,
+        ifr_v,
+        one_minus_ifr,
+        one_minus_ifr_v,
+    };
+    let mut final_uninfected = 0.0_f64;
+
+    let diag = solve_rk45_observe_with_workspace(
+        &fast_ode,
+        (t_start, t_end),
+        y0,
+        t_eval,
+        ode_config,
+        rk45,
+        |k, state| {
+            let (blocks, _) = state.as_chunks::<SEIRV_COMPARTMENTS_PER_AGE>();
+            let mut inf_sum = 0.0_f64;
+            let mut d_sum = 0.0_f64;
+            let mut uninf_sum = 0.0_f64;
+            if living_scaling {
+                for (a, blk) in blocks.iter().enumerate().take(n) {
+                    let pop_a = model.params.population[a];
+                    s_vec[a] = blk[0];
+                    v_vec[a] = blk[1];
+                    uninf_sum += blk[0] + blk[1];
+                    inf_sum += blk[4] + blk[5];
+                    d_sum += blk[7];
+                    let d_live = (pop_a - blk[7]).max(1e-12 * pop_a);
+                    col_denom_ratio[a] = pop_a / d_live;
+                    eff_i[a] = (blk[4] + one_minus_vei * blk[5]) / d_live;
+                }
+                matvec_4row_unrolled(c_data, n, eff_i, inc_terms);
+                for a in 0..n {
+                    let lam_a = q_susc[a] * inc_terms[a];
+                    inc_terms[a] = lam_a * (s_vec[a] + one_minus_ves * v_vec[a]);
+                }
+            } else {
+                for (a, blk) in blocks.iter().enumerate().take(n) {
+                    s_vec[a] = blk[0];
+                    v_vec[a] = blk[1];
+                    uninf_sum += blk[0] + blk[1];
+                    inf_sum += blk[4] + blk[5];
+                    d_sum += blk[7];
+                    eff_i[a] = blk[4] + one_minus_vei * blk[5];
+                }
+                matvec_4row_unrolled(scaled_c_fixed, n, eff_i, inc_terms);
+                for a in 0..n {
+                    inc_terms[a] *= s_vec[a] + one_minus_ves * v_vec[a];
+                }
+            }
+            if k == nt - 1 {
+                final_uninfected = uninf_sum;
+            }
+            out_inc[k] = neumaier_sum(inc_terms);
+            out_inf[k] = inf_sum;
+            out_deaths[k] = d_sum;
+            out_reff[k] = fast_reff_with_fallback_ws(
+                &model.params,
+                s_vec,
+                v_vec,
+                q_susc,
+                c_col_scaled,
+                sym_m,
+                inv_sqrt_gamma,
+                sym_beta,
+                col_denom_ratio,
+                living_scaling,
+                warm_v,
+                prev1_v,
+                prev2_v,
+                prev3_v,
+                warm_w,
+                v_mul,
+                row_scale,
+                k_buf,
+                hess_work,
+                warm_len,
+            )?;
+            Ok(())
+        },
+    )?;
+
+    let final_attack_rate = ((total_pop - final_uninfected) / total_pop).clamp(0.0, 1.0);
     let final_deaths = out_deaths[nt - 1];
 
     Ok((final_attack_rate, final_deaths, diag.n_fev))
@@ -1409,6 +1982,8 @@ pub fn run_seirv_ensemble(
     let m = uncertainty.num_trajectories;
     let nt = t_eval.len();
     let total_pop = neumaier_sum(&base_params.population);
+    let sym_contact = build_symmetric_contact_ratio(base_params);
+    let sym_m_ref = sym_contact.as_deref();
 
     let hw_threads = std::thread::available_parallelism()
         .map(usize::from)
@@ -1463,13 +2038,14 @@ pub fn run_seirv_ensemble(
             start += len;
 
             handles.push(scope.spawn(move || -> Result<usize> {
-                let mut ws = SeirvThreadWorkspace::new(base_params, nt)?;
+                let mut ws = SeirvThreadWorkspace::new(base_params)?;
                 let mut local_fev = 0_usize;
                 for offset in 0..len {
                     let stream_id = (chunk_start + offset) as u64;
                     let sl = offset * nt..(offset + 1) * nt;
                     let (ar, fd, n_fev) = run_single_trajectory_into(
                         base_params,
+                        sym_m_ref,
                         total_pop,
                         y0,
                         t_eval,
@@ -1558,33 +2134,40 @@ pub fn run_seirv_ensemble(
             k_start += k_len;
 
             handles.push(scope.spawn(move || -> Result<()> {
-                let mut sample_buf = vec![0.0_f64; m];
-                let mut sort_buf = Vec::with_capacity(m);
-                for offset in 0..k_len {
-                    let k = ks + offset;
-                    for s in 0..m {
-                        sample_buf[s] = inc_ref[s * nt + k];
-                    }
-                    q_inc[offset] =
-                        QuantileSummary::from_samples_with_buf(&sample_buf, &mut sort_buf)?;
+                // Cache-tiled transpose across TILE_K = 8 consecutive time points (1 full 64-byte
+                // cache line per trajectory row; 320 KiB tile fits inside L2 cache) paired with
+                // in-place O(M) Introselect quantile extraction (eliminates 58.5 MiB copy).
+                const TILE_K: usize = 8;
+                let mut tile_buf = vec![0.0_f64; TILE_K * m];
+                let mut off = 0_usize;
+                while off < k_len {
+                    let t_cnt = TILE_K.min(k_len - off);
+                    let k0 = ks + off;
 
-                    for s in 0..m {
-                        sample_buf[s] = inf_ref[s * nt + k];
-                    }
-                    q_inf[offset] =
-                        QuantileSummary::from_samples_with_buf(&sample_buf, &mut sort_buf)?;
+                    let aggregate_metric = |src_flat: &[f64],
+                                            dst_q: &mut [QuantileSummary],
+                                            tbuf: &mut [f64]|
+                     -> Result<()> {
+                        for s in 0..m {
+                            let row = &src_flat[s * nt + k0..s * nt + k0 + t_cnt];
+                            for (dk, &val) in row.iter().enumerate() {
+                                tbuf[dk * m + s] = val;
+                            }
+                        }
+                        for dk in 0..t_cnt {
+                            dst_q[dk] = QuantileSummary::from_samples_in_place(
+                                &mut tbuf[dk * m..(dk + 1) * m],
+                            )?;
+                        }
+                        Ok(())
+                    };
 
-                    for s in 0..m {
-                        sample_buf[s] = deaths_ref[s * nt + k];
-                    }
-                    q_d[offset] =
-                        QuantileSummary::from_samples_with_buf(&sample_buf, &mut sort_buf)?;
+                    aggregate_metric(inc_ref, &mut q_inc[off..off + t_cnt], &mut tile_buf)?;
+                    aggregate_metric(inf_ref, &mut q_inf[off..off + t_cnt], &mut tile_buf)?;
+                    aggregate_metric(deaths_ref, &mut q_d[off..off + t_cnt], &mut tile_buf)?;
+                    aggregate_metric(reff_ref, &mut q_r[off..off + t_cnt], &mut tile_buf)?;
 
-                    for s in 0..m {
-                        sample_buf[s] = reff_ref[s * nt + k];
-                    }
-                    q_r[offset] =
-                        QuantileSummary::from_samples_with_buf(&sample_buf, &mut sort_buf)?;
+                    off += t_cnt;
                 }
                 Ok(())
             }));
@@ -1606,9 +2189,8 @@ pub fn run_seirv_ensemble(
         res?;
     }
 
-    let mut sort_buf = Vec::with_capacity(m);
-    let final_attack_rate = QuantileSummary::from_samples_with_buf(&final_ar_vec, &mut sort_buf)?;
-    let final_deaths = QuantileSummary::from_samples_with_buf(&final_d_vec, &mut sort_buf)?;
+    let final_attack_rate = QuantileSummary::from_samples_in_place(&mut final_ar_vec)?;
+    let final_deaths = QuantileSummary::from_samples_in_place(&mut final_d_vec)?;
 
     Ok(SeirvEnsembleSummary {
         t_eval: t_eval.to_vec(),
@@ -1714,41 +2296,67 @@ pub fn estimate_exponential_growth_rate_parallel(
     let t_mean = neumaier_sum(times) / n_f;
     let y_mean = neumaier_sum(&log_y) / n_f;
 
-    let dt: Vec<f64> = times.iter().map(|&t| t - t_mean).collect();
-    let dy: Vec<f64> = log_y.iter().map(|&y| y - y_mean).collect();
-
-    let stt_terms: Vec<f64> = dt.iter().map(|&x| x * x).collect();
-    let sty_terms: Vec<f64> = dt.iter().zip(dy.iter()).map(|(&x, &y)| x * y).collect();
-    let syy_terms: Vec<f64> = dy.iter().map(|&y| y * y).collect();
-
-    let stt = neumaier_sum(&stt_terms);
+    let mut stt_s = 0.0_f64;
+    let mut stt_c = 0.0_f64;
+    let mut sty_s = 0.0_f64;
+    let mut sty_c = 0.0_f64;
+    let mut syy_s = 0.0_f64;
+    let mut syy_c = 0.0_f64;
+    let neumaier_acc = |sum: &mut f64, comp: &mut f64, x: f64| {
+        let t = *sum + x;
+        if sum.abs() >= x.abs() {
+            *comp += (*sum - t) + x;
+        } else {
+            *comp += (x - t) + *sum;
+        }
+        *sum = t;
+    };
+    for k in 0..n {
+        let dt_k = times[k] - t_mean;
+        let dy_k = log_y[k] - y_mean;
+        neumaier_acc(&mut stt_s, &mut stt_c, dt_k * dt_k);
+        neumaier_acc(&mut sty_s, &mut sty_c, dt_k * dy_k);
+        neumaier_acc(&mut syy_s, &mut syy_c, dy_k * dy_k);
+    }
+    let stt = stt_s + stt_c;
     if stt <= 0.0 {
         return Err(EpidemicError::SingularMatrix {
             context: "estimate_exponential_growth_rate (zero variance in times)",
         });
     }
-    let sty = neumaier_sum(&sty_terms);
-    let syy = neumaier_sum(&syy_terms);
+    let sty = sty_s + sty_c;
+    let syy = syy_s + syy_c;
 
     let r_hat = sty / stt;
     let intercept = y_mean - r_hat * t_mean;
 
-    let residuals: Vec<f64> = (0..n)
-        .map(|k| log_y[k] - (intercept + r_hat * times[k]))
-        .collect();
-    let rss_terms: Vec<f64> = residuals.iter().map(|&e| e * e).collect();
-    let rss = neumaier_sum(&rss_terms);
+    let mut rss_s = 0.0_f64;
+    let mut rss_c = 0.0_f64;
+    let mut hc_s = 0.0_f64;
+    let mut hc_c = 0.0_f64;
+    let mut dw_s = 0.0_f64;
+    let mut dw_c = 0.0_f64;
+    let mut prev_res = 0.0_f64;
+    for k in 0..n {
+        let dt_k = times[k] - t_mean;
+        let e_k = log_y[k] - (intercept + r_hat * times[k]);
+        neumaier_acc(&mut rss_s, &mut rss_c, e_k * e_k);
+        let xe = dt_k * e_k;
+        neumaier_acc(&mut hc_s, &mut hc_c, xe * xe);
+        if k > 0 {
+            let d = e_k - prev_res;
+            neumaier_acc(&mut dw_s, &mut dw_c, d * d);
+        }
+        prev_res = e_k;
+    }
+    let rss = rss_s + rss_c;
+    let hc_sum = hc_s + hc_c;
+    let dw_num = dw_s + dw_c;
 
     let df = (n - 2) as f64;
     let s2 = rss / df;
     let se_ols = (s2 / stt).sqrt();
-
-    let hc_terms: Vec<f64> = dt
-        .iter()
-        .zip(residuals.iter())
-        .map(|(&x, &e)| (x * e) * (x * e))
-        .collect();
-    let se_sandwich_hc1 = ((n_f / df) * neumaier_sum(&hc_terms)).sqrt() / stt;
+    let se_sandwich_hc1 = ((n_f / df) * hc_sum).sqrt() / stt;
 
     let se_cluster = if let Some(cids) = cluster_ids {
         let mut uniq: Vec<usize> = cids.to_vec();
@@ -1765,13 +2373,19 @@ pub fn estimate_exponential_growth_rate_parallel(
         let mut c_scores = vec![0.0_f64; g];
         for (k, &cid) in cids.iter().enumerate() {
             if let Ok(pos) = uniq.binary_search(&cid) {
-                c_scores[pos] += dt[k] * residuals[k];
+                let dt_k = times[k] - t_mean;
+                let e_k = log_y[k] - (intercept + r_hat * times[k]);
+                c_scores[pos] += dt_k * e_k;
             }
         }
-        let c_sq: Vec<f64> = c_scores.iter().map(|&s| s * s).collect();
+        let mut c_sq_s = 0.0_f64;
+        let mut c_sq_c = 0.0_f64;
+        for &s in &c_scores {
+            neumaier_acc(&mut c_sq_s, &mut c_sq_c, s * s);
+        }
         let g_f = g as f64;
         let corr = (g_f / (g_f - 1.0)) * ((n_f - 1.0) / df);
-        Some((corr * neumaier_sum(&c_sq)).sqrt() / stt)
+        Some((corr * (c_sq_s + c_sq_c)).sqrt() / stt)
     } else {
         None
     };
@@ -1809,8 +2423,8 @@ pub fn estimate_exponential_growth_rate_parallel(
             let mut c_sty = vec![0.0_f64; g];
             for (k, &cid) in cids.iter().enumerate() {
                 if let Ok(pos) = uniq.binary_search(&cid) {
-                    let dt_k = dt[k];
-                    let dy_k = dy[k];
+                    let dt_k = times[k] - t_mean;
+                    let dy_k = log_y[k] - y_mean;
                     c_n[pos] += 1;
                     c_st[pos] += dt_k;
                     c_sy[pos] += dy_k;
@@ -1928,17 +2542,7 @@ pub fn estimate_exponential_growth_rate_parallel(
     };
     let adj_r_squared = 1.0 - (1.0 - r_squared) * ((n_f - 1.0) / df);
 
-    let durbin_watson = if rss > 0.0 {
-        let diff_sq: Vec<f64> = (1..n)
-            .map(|k| {
-                let d = residuals[k] - residuals[k - 1];
-                d * d
-            })
-            .collect();
-        neumaier_sum(&diff_sq) / rss
-    } else {
-        2.0
-    };
+    let durbin_watson = if rss > 0.0 { dw_num / rss } else { 2.0 };
 
     let doubling_time = if r_hat != 0.0 {
         std::f64::consts::LN_2 / r_hat

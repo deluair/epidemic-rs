@@ -630,7 +630,8 @@ fn test_fd_ngm_caswell_sensitivity_matrix() {
 
     assert!((neumaier_sum(elas.as_slice()) - 1.0).abs() < 1e-11);
 
-    let h = 1e-6;
+    // Optimal central-difference step (~eps^(1/3) * R0) for small off-diagonal entry sens ~ 4.6e-3.
+    let h = 1e-5;
     let identity = Matrix::identity(16);
     for &(a, b) in &[(0, 0), (2, 7), (7, 7), (10, 14), (15, 12)] {
         let mut kp = k.clone();

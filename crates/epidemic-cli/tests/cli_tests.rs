@@ -279,6 +279,17 @@ fn test_cli_bench_runs_cold_and_warm_iterations() {
     assert_eq!(json_as_f64(json_get(&j, "warm_runs")), 2.0);
     assert!(json_as_f64(json_get(&j, "cold_ms")) > 0.0);
     assert!(json_as_f64(json_get(&j, "median_ms")) > 0.0);
+    assert!(json_as_f64(json_get(&j, "scale_ms_median")) > 0.0);
+    assert_eq!(
+        json_as_f64(json_get(&j, "scale_ms_median")),
+        json_as_f64(json_get(&j, "median_ms"))
+    );
+    let scaling = json_get(&j, "threads_scaling");
+    assert_eq!(json_as_f64(json_get(scaling, "threads_1")), 1.0);
+    assert_eq!(json_as_f64(json_get(scaling, "threads_n")), 2.0);
+    assert!(json_as_f64(json_get(scaling, "threads_1_ms")) > 0.0);
+    assert!(json_as_f64(json_get(scaling, "threads_n_ms")) > 0.0);
+    assert!(json_as_f64(json_get(scaling, "speedup_x")) > 0.0);
     let est = json_get(&j, "estimates");
     assert!(json_as_f64(json_get(est, "ert_max_euler_residual")) < 1e-10);
     assert!((json_as_f64(json_get(est, "ngm_r0")) - 2.5).abs() < 1e-8);

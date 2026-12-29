@@ -1382,6 +1382,7 @@ def run_benchmark(
         },
         "cold_ms": cold_ms,
         "median_ms": med_total,
+        "scale_ms_median": med_total,
         "min_ms": float(np.min(totals)),
         "max_ms": float(np.max(totals)),
         "runs_ms": totals,
@@ -1467,6 +1468,7 @@ def main() -> None:
         )
         result = {
             "engine": "python_numpy_scipy",
+            "scale_ms_median": float(bench_scale["median_ms"]),
             "parity_oracle": parity_out,
             "bench_parity": bench_parity,
             "bench_scale": bench_scale,

@@ -5,10 +5,10 @@ use crate::compartmental::{
     AgeSeirvModel, AgeSeirvParams, ContactScaling, SeirvCompartment, SEIRV_COMPARTMENTS_PER_AGE,
 };
 use crate::error::{EpidemicError, Result};
-use crate::linalg::{dot_unrolled, neumaier_sum};
+use crate::linalg::{matvec_4row_unrolled, neumaier_sum};
 use crate::ngm::{age_seirv_ngm, reff_vaccine_gradient};
 use crate::ode::{
-    solve_rk45_with_workspace, DenseTrajectory, OdeSystem, Rk45Config, Rk45Workspace,
+    solve_rk45_terminal_with_workspace, FlatDenseTrajectory, OdeSystem, Rk45Config, Rk45Workspace,
 };
 
 /// Policy loss objective $J(v)$ minimized over age-targeted vaccine dose allocations $v \in \mathcal{C}$.
@@ -294,13 +294,38 @@ pub struct StrategyComparison {
     pub optimal: AllocationResult,
 }
 
-/// Exact $O(A \log A)$ Euclidean projection onto the capped simplex
-/// $\mathcal{C} = \{x \in \mathbb{R}^A : 0 \le x_a \le u_a,\; \sum_a x_a \le B\}$.
-pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> Result<Vec<f64>> {
-    if y.len() != upper_bounds.len() || y.is_empty() {
+/// Reusable scratch buffers for zero-allocation capped-simplex Euclidean projections.
+#[derive(Debug, Default)]
+struct SimplexProjScratch {
+    bps: Vec<f64>,
+    free_idx: Vec<usize>,
+    jump_idx: Vec<usize>,
+}
+
+impl SimplexProjScratch {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            bps: Vec::with_capacity(2 * n),
+            free_idx: Vec::with_capacity(n),
+            jump_idx: Vec::with_capacity(n),
+        }
+    }
+}
+
+/// Zero-allocation exact $O(A \log A)$ Euclidean projection onto the capped simplex
+/// $\mathcal{C} = \{x \in \mathbb{R}^A : 0 \le x_a \le u_a,\; \sum_a x_a \le B\}$,
+/// writing the projected point directly into `out`.
+fn project_capped_simplex_into(
+    y: &[f64],
+    upper_bounds: &[f64],
+    budget: f64,
+    scratch: &mut SimplexProjScratch,
+    out: &mut [f64],
+) -> Result<()> {
+    if y.len() != upper_bounds.len() || y.len() != out.len() || y.is_empty() {
         return Err(EpidemicError::DimensionMismatch {
-            expected: "matching non-empty y and upper_bounds".to_string(),
-            actual: format!("y={}, u={}", y.len(), upper_bounds.len()),
+            expected: "matching non-empty y, upper_bounds, and out".to_string(),
+            actual: format!("y={}, u={}, out={}", y.len(), upper_bounds.len(), out.len()),
         });
     }
     if !budget.is_finite() || budget < 0.0 {
@@ -327,25 +352,28 @@ pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> R
 
     let n = y.len();
     if budget == 0.0 {
-        return Ok(vec![0.0; n]);
+        out.fill(0.0);
+        return Ok(());
     }
 
     // Check unconstrained box projection (nu = 0).
-    let x0: Vec<f64> = (0..n).map(|a| y[a].clamp(0.0, upper_bounds[a])).collect();
-    if neumaier_sum(&x0) <= budget {
-        return Ok(x0);
+    for a in 0..n {
+        out[a] = y[a].clamp(0.0, upper_bounds[a]);
+    }
+    if neumaier_sum(out) <= budget {
+        return Ok(());
     }
 
     // Collect all unique piecewise-linear breakpoints {y_a, y_a - u_a} sorted descending.
-    let mut bps = Vec::with_capacity(2 * n);
+    scratch.bps.clear();
     for a in 0..n {
         if upper_bounds[a] > 0.0 {
-            bps.push(y[a]);
-            bps.push(y[a] - upper_bounds[a]);
+            scratch.bps.push(y[a]);
+            scratch.bps.push(y[a] - upper_bounds[a]);
         }
     }
-    bps.sort_by(|a, b| b.total_cmp(a));
-    bps.dedup();
+    scratch.bps.sort_by(|a, b| b.total_cmp(a));
+    scratch.bps.dedup();
 
     let eval_sum = |nu: f64| -> f64 {
         let mut sum = 0.0_f64;
@@ -365,23 +393,21 @@ pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> R
 
     // Binary search on descending breakpoints where eval_sum(bps[k]) increases strictly with k.
     let mut lo = 0_usize;
-    let mut hi = bps.len() - 1;
+    let mut hi = scratch.bps.len() - 1;
     while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2;
-        if eval_sum(bps[mid]) <= budget {
+        if eval_sum(scratch.bps[mid]) <= budget {
             lo = mid;
         } else {
             hi = mid;
         }
     }
 
-    // On (bps[hi], bps[lo]), active free & upper-saturated sets are strictly constant.
-    // Using the shift-invariant formula x_a = (y_a - y_bar_free) + (B - sum_sat) / m_free
-    // eliminates catastrophic cancellation when |y_a| >> u_a.
-    let nu_mid = 0.5 * (bps[lo] + bps[hi]);
-    let mut free_idx = Vec::with_capacity(n);
-    let mut sat_u = Vec::with_capacity(n);
-    let mut out = vec![0.0_f64; n];
+    let nu_mid = 0.5 * (scratch.bps[lo] + scratch.bps[hi]);
+    scratch.free_idx.clear();
+    let mut sat_sum = 0.0_f64;
+    let mut sat_comp = 0.0_f64;
+    out.fill(0.0);
     for a in 0..n {
         let u_a = upper_bounds[a];
         if u_a <= 0.0 {
@@ -389,36 +415,52 @@ pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> R
         }
         let val = y[a] - nu_mid;
         if val >= u_a {
-            sat_u.push(u_a);
+            let t = sat_sum + u_a;
+            if sat_sum.abs() >= u_a.abs() {
+                sat_comp += (sat_sum - t) + u_a;
+            } else {
+                sat_comp += (u_a - t) + sat_sum;
+            }
+            sat_sum = t;
             out[a] = u_a;
         } else if val > 0.0 {
-            free_idx.push(a);
+            scratch.free_idx.push(a);
         }
     }
 
-    if !free_idx.is_empty() {
-        let free_y: Vec<f64> = free_idx.iter().map(|&a| y[a]).collect();
-        let y_bar = neumaier_sum(&free_y) / (free_idx.len() as f64);
-        let rem_budget = (budget - neumaier_sum(&sat_u)).max(0.0);
-        let avg_alloc = rem_budget / (free_idx.len() as f64);
-        for &a in &free_idx {
+    if !scratch.free_idx.is_empty() {
+        let mut fy_sum = 0.0_f64;
+        let mut fy_comp = 0.0_f64;
+        for &a in &scratch.free_idx {
+            let ya = y[a];
+            let t = fy_sum + ya;
+            if fy_sum.abs() >= ya.abs() {
+                fy_comp += (fy_sum - t) + ya;
+            } else {
+                fy_comp += (ya - t) + fy_sum;
+            }
+            fy_sum = t;
+        }
+        let m_free = scratch.free_idx.len() as f64;
+        let y_bar = (fy_sum + fy_comp) / m_free;
+        let rem_budget = (budget - (sat_sum + sat_comp)).max(0.0);
+        let avg_alloc = rem_budget / m_free;
+        for &a in &scratch.free_idx {
             out[a] = ((y[a] - y_bar) + avg_alloc).clamp(0.0, upper_bounds[a]);
         }
-        return Ok(out);
+        return Ok(());
     }
 
-    // Degenerate IEEE-754 tie case (|y_a| >> u_a so y_a - u_a == y_a collapsed onto a single
-    // breakpoint, or all eligible y_a are equal): locate the exact jump breakpoint nu_jump where
-    // the cumulative mass crosses `budget`, saturate coordinates strictly above nu_jump, and
-    // water-fill the remaining budget across coordinates tied at nu_jump.
+    // Degenerate IEEE-754 tie case.
     out.fill(0.0);
-    let nu_jump = if eval_sum(bps[hi]) <= budget {
-        bps[hi]
+    let nu_jump = if eval_sum(scratch.bps[hi]) <= budget {
+        scratch.bps[hi]
     } else {
-        bps[lo]
+        scratch.bps[lo]
     };
-    let mut strict_sat = Vec::with_capacity(n);
-    let mut jump_idx = Vec::with_capacity(n);
+    let mut s_sum = 0.0_f64;
+    let mut s_comp = 0.0_f64;
+    scratch.jump_idx.clear();
     for a in 0..n {
         let u_a = upper_bounds[a];
         if u_a <= 0.0 {
@@ -427,16 +469,24 @@ pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> R
         let at_jump = (y[a] - nu_jump).clamp(0.0, u_a);
         if at_jump > 0.0 {
             out[a] = at_jump;
-            strict_sat.push(at_jump);
+            let t = s_sum + at_jump;
+            if s_sum.abs() >= at_jump.abs() {
+                s_comp += (s_sum - t) + at_jump;
+            } else {
+                s_comp += (at_jump - t) + s_sum;
+            }
+            s_sum = t;
         } else if y[a] >= nu_jump {
-            jump_idx.push(a);
+            scratch.jump_idx.push(a);
         }
     }
-    let mut rem = (budget - neumaier_sum(&strict_sat)).max(0.0);
-    if !jump_idx.is_empty() && rem > 0.0 {
-        jump_idx.sort_by(|&i, &j| upper_bounds[i].total_cmp(&upper_bounds[j]));
-        let mut active = jump_idx.len();
-        for &a in &jump_idx {
+    let mut rem = (budget - (s_sum + s_comp)).max(0.0);
+    if !scratch.jump_idx.is_empty() && rem > 0.0 {
+        scratch
+            .jump_idx
+            .sort_by(|&i, &j| upper_bounds[i].total_cmp(&upper_bounds[j]));
+        let mut active = scratch.jump_idx.len();
+        for &a in &scratch.jump_idx {
             let share = rem / (active as f64);
             let give = share.min(upper_bounds[a]);
             out[a] = give;
@@ -444,37 +494,26 @@ pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> R
             active -= 1;
         }
     }
+    Ok(())
+}
+
+/// Exact $O(A \log A)$ Euclidean projection onto the capped simplex
+/// $\mathcal{C} = \{x \in \mathbb{R}^A : 0 \le x_a \le u_a,\; \sum_a x_a \le B\}$.
+pub fn project_capped_simplex(y: &[f64], upper_bounds: &[f64], budget: f64) -> Result<Vec<f64>> {
+    let mut out = vec![0.0_f64; y.len()];
+    let mut scratch = SimplexProjScratch::with_capacity(y.len());
+    project_capped_simplex_into(y, upper_bounds, budget, &mut scratch, &mut out)?;
     Ok(out)
 }
 
 /// Linear continuous adjoint ODE system $\dot{\psi} = -(\partial f / \partial y)^T \psi$
-/// for the age-stratified SEIR-V dynamics, precomputing the transposed scaled contact matrix
-/// so inner RHS calls perform contiguous 4x-unrolled dot products with zero heap allocations.
+/// borrowing precomputed `ut_ct_scaled` and a reusable [`FlatDenseTrajectory`] so inner
+/// backward ODE evaluations perform zero heap allocations.
 struct AdjointSeirvSystem<'a> {
     model: &'a AgeSeirvModel,
-    forward_dense: &'a DenseTrajectory,
+    forward_dense: &'a FlatDenseTrajectory,
     /// Precomputed row-major $A \times A$ matrix with entry `(a, c) = q * u_c * C_{c, a}`.
-    ut_ct_scaled: Vec<f64>,
-}
-
-impl<'a> AdjointSeirvSystem<'a> {
-    fn new(model: &'a AgeSeirvModel, forward_dense: &'a DenseTrajectory) -> Self {
-        let params = &model.params;
-        let n = params.num_groups();
-        let q = params.transmissibility;
-        let c_data = params.contact_matrix.as_slice();
-        let mut ut_ct_scaled = vec![0.0_f64; n * n];
-        for a in 0..n {
-            for c in 0..n {
-                ut_ct_scaled[a * n + c] = q * params.susceptibility[c] * c_data[c * n + a];
-            }
-        }
-        Self {
-            model,
-            forward_dense,
-            ut_ct_scaled,
-        }
-    }
+    ut_ct_scaled: &'a [f64],
 }
 
 impl<'a> OdeSystem for AdjointSeirvSystem<'a> {
@@ -493,36 +532,40 @@ impl<'a> OdeSystem for AdjointSeirvSystem<'a> {
             });
         }
 
-        // Stack-allocated fast path for A <= 32 (including canonical A = 16, expected = 128).
-        let mut stack_y = [0.0_f64; 256];
-        let mut stack_eff = [0.0_f64; 32];
-        let mut stack_g = [0.0_f64; 32];
-        let mut stack_lam = [0.0_f64; 32];
+        // Stack-allocated fast path for A <= 64 (including canonical A = 16, expected = 128).
+        let mut stack_y = [0.0_f64; 512];
+        let mut stack_eff = [0.0_f64; 64];
+        let mut stack_g = [0.0_f64; 64];
+        let mut stack_lam = [0.0_f64; 64];
+        let mut stack_trans = [0.0_f64; 64];
         let mut heap_y;
         let mut heap_eff;
         let mut heap_g;
         let mut heap_lam;
+        let mut heap_trans;
 
-        let (y, eff_i, g_vec, lam_vec): (&mut [f64], &mut [f64], &mut [f64], &mut [f64]) =
-            if n <= 32 {
-                (
-                    &mut stack_y[..expected],
-                    &mut stack_eff[..n],
-                    &mut stack_g[..n],
-                    &mut stack_lam[..n],
-                )
-            } else {
-                heap_y = vec![0.0_f64; expected];
-                heap_eff = vec![0.0_f64; n];
-                heap_g = vec![0.0_f64; n];
-                heap_lam = vec![0.0_f64; n];
-                (
-                    &mut heap_y[..expected],
-                    &mut heap_eff[..n],
-                    &mut heap_g[..n],
-                    &mut heap_lam[..n],
-                )
-            };
+        let (y, eff_i, g_vec, lam_vec, trans_vec) = if n <= 64 {
+            (
+                &mut stack_y[..expected],
+                &mut stack_eff[..n],
+                &mut stack_g[..n],
+                &mut stack_lam[..n],
+                &mut stack_trans[..n],
+            )
+        } else {
+            heap_y = vec![0.0_f64; expected];
+            heap_eff = vec![0.0_f64; n];
+            heap_g = vec![0.0_f64; n];
+            heap_lam = vec![0.0_f64; n];
+            heap_trans = vec![0.0_f64; n];
+            (
+                &mut heap_y[..expected],
+                &mut heap_eff[..n],
+                &mut heap_g[..n],
+                &mut heap_lam[..n],
+                &mut heap_trans[..n],
+            )
+        };
 
         self.forward_dense.eval_into(t, y)?;
         params.effective_infectious_ratios(y, eff_i);
@@ -536,15 +579,17 @@ impl<'a> OdeSystem for AdjointSeirvSystem<'a> {
         let omega_r = params.waning_recovered;
         let active_vacc_rates = self.model.active_vacc_rates_at(t);
 
-        for c in 0..n {
+        for (c, g_slot) in g_vec.iter_mut().enumerate().take(n) {
             let base = c * SEIRV_COMPARTMENTS_PER_AGE;
             let s_c = y[base];
             let v_c = y[base + 1];
-            g_vec[c] = (psi[base + 2] - psi[base]) * s_c
+            *g_slot = (psi[base + 2] - psi[base]) * s_c
                 + one_minus_ves * (psi[base + 3] - psi[base + 1]) * v_c;
-
-            let row = &c_data[c * n..(c + 1) * n];
-            lam_vec[c] = q * params.susceptibility[c] * dot_unrolled(row, eff_i);
+        }
+        matvec_4row_unrolled(c_data, n, eff_i, lam_vec);
+        matvec_4row_unrolled(self.ut_ct_scaled, n, g_vec, trans_vec);
+        for c in 0..n {
+            lam_vec[c] *= q * params.susceptibility[c];
         }
 
         for a in 0..n {
@@ -567,7 +612,7 @@ impl<'a> OdeSystem for AdjointSeirvSystem<'a> {
                 }
             };
 
-            let trans_sum = dot_unrolled(&self.ut_ct_scaled[a * n..(a + 1) * n], g_vec);
+            let trans_sum = trans_vec[a];
             let coupling_a = trans_sum / denom_a;
 
             let psi_s = psi[base];
@@ -605,6 +650,61 @@ impl<'a> OdeSystem for AdjointSeirvSystem<'a> {
     }
 }
 
+/// Reusable per-thread scratch workspace for zero-allocation forward/adjoint ODE solves,
+/// capped-simplex projections, and spectral PGD iterations in vaccine allocation optimization.
+struct VaccineOptScratch {
+    ut_ct_scaled: Vec<f64>,
+    rk45_ws: Rk45Workspace,
+    flat_dense: FlatDenseTrajectory,
+    y0: Vec<f64>,
+    y_end: Vec<f64>,
+    psi_t: Vec<f64>,
+    psi_0: Vec<f64>,
+    s0_base: Vec<f64>,
+    v0_base: Vec<f64>,
+    deaths_by_age: Vec<f64>,
+    inf_by_age: Vec<f64>,
+    terms_buf: Vec<f64>,
+    y_cand: Vec<f64>,
+    kkt_trial: Vec<f64>,
+    kkt_proj: Vec<f64>,
+    proj: SimplexProjScratch,
+}
+
+impl VaccineOptScratch {
+    fn new(model: &AgeSeirvModel) -> Self {
+        let params = &model.params;
+        let n = params.num_groups();
+        let dim = model.dim();
+        let q = params.transmissibility;
+        let c_data = params.contact_matrix.as_slice();
+        let mut ut_ct_scaled = vec![0.0_f64; n * n];
+        for a in 0..n {
+            for c in 0..n {
+                ut_ct_scaled[a * n + c] = q * params.susceptibility[c] * c_data[c * n + a];
+            }
+        }
+        Self {
+            ut_ct_scaled,
+            rk45_ws: Rk45Workspace::with_capacity(dim),
+            flat_dense: FlatDenseTrajectory::with_capacity(dim, 128),
+            y0: vec![0.0_f64; dim],
+            y_end: vec![0.0_f64; dim],
+            psi_t: vec![0.0_f64; dim],
+            psi_0: vec![0.0_f64; dim],
+            s0_base: vec![0.0_f64; n],
+            v0_base: vec![0.0_f64; n],
+            deaths_by_age: vec![0.0_f64; n],
+            inf_by_age: vec![0.0_f64; n],
+            terms_buf: vec![0.0_f64; n],
+            y_cand: vec![0.0_f64; n],
+            kkt_trial: vec![0.0_f64; n],
+            kkt_proj: vec![0.0_f64; n],
+            proj: SimplexProjScratch::with_capacity(n),
+        }
+    }
+}
+
 /// Internal detailed evaluation returning objective, gradient, deaths, infections, and post-vaccine Reff.
 struct DetailedEval {
     objective: f64,
@@ -614,14 +714,23 @@ struct DetailedEval {
     post_vaccine_reff: f64,
 }
 
-fn evaluate_detailed_with_workspace(
+/// Forward-only evaluation populating `scratch.flat_dense`, `scratch.y_end`, and `scratch.psi_t`
+/// with zero heap allocations. For `MinimizeReff`, also computes the exact NGM gradient directly.
+struct ForwardEval {
+    objective: f64,
+    total_deaths: f64,
+    total_infections: f64,
+    reff_grad: Option<Vec<f64>>,
+}
+
+fn evaluate_forward_with_scratch(
     model: &AgeSeirvModel,
     y0_base: &[f64],
     doses: &[f64],
     objective: &AllocationObjective,
     ode_config: &Rk45Config,
-    rk45_ws: &mut Rk45Workspace,
-) -> Result<DetailedEval> {
+    scratch: &mut VaccineOptScratch,
+) -> Result<ForwardEval> {
     let params = &model.params;
     let n = params.num_groups();
     let expected_dim = n * SEIRV_COMPARTMENTS_PER_AGE;
@@ -639,9 +748,7 @@ fn evaluate_detailed_with_workspace(
     }
     objective.validate(n)?;
 
-    let mut s0_base = Vec::with_capacity(n);
-    let mut v0_base = Vec::with_capacity(n);
-    let mut y0 = y0_base.to_vec();
+    scratch.y0.copy_from_slice(y0_base);
     for (a, &d_a) in doses.iter().enumerate() {
         let base = a * SEIRV_COMPARTMENTS_PER_AGE;
         let s_a = y0_base[base];
@@ -654,79 +761,64 @@ fn evaluate_detailed_with_workspace(
             });
         }
         let d_clamped = d_a.clamp(0.0, s_a);
-        s0_base.push(s_a);
-        v0_base.push(v_a);
-        y0[base] = s_a - d_clamped;
-        y0[base + 1] = v_a + d_clamped;
+        scratch.s0_base[a] = s_a;
+        scratch.v0_base[a] = v_a;
+        scratch.y0[base] = s_a - d_clamped;
+        scratch.y0[base + 1] = v_a + d_clamped;
     }
 
     if let AllocationObjective::MinimizeReff = objective {
-        let (reff, grad) = reff_vaccine_gradient(params, &s0_base, &v0_base, doses)?;
-        return Ok(DetailedEval {
+        let (reff, grad) =
+            reff_vaccine_gradient(params, &scratch.s0_base, &scratch.v0_base, doses)?;
+        return Ok(ForwardEval {
             objective: reff,
-            gradient: grad,
             total_deaths: 0.0,
             total_infections: 0.0,
-            post_vaccine_reff: reff,
+            reff_grad: Some(grad),
         });
     }
 
     let horizon = objective.horizon().unwrap_or(365.0);
-    let fwd =
-        solve_rk45_with_workspace(model, (0.0, horizon), &y0, None, ode_config, true, rk45_ws)?;
-    let dense = match fwd.dense.as_ref() {
-        Some(d) => d,
-        None => {
-            return Err(EpidemicError::ConvergenceFailure {
-                algorithm: "vaccine_opt::evaluate_detailed (missing dense output)",
-                iterations: 0,
-                residual: f64::NAN,
-            });
-        }
-    };
-    let y_end = match fwd.y.last() {
-        Some(y) => y,
-        None => {
-            return Err(EpidemicError::ConvergenceFailure {
-                algorithm: "vaccine_opt::evaluate_detailed (empty ODE solution)",
-                iterations: 0,
-                residual: f64::NAN,
-            });
-        }
-    };
+    solve_rk45_terminal_with_workspace(
+        model,
+        (0.0, horizon),
+        &scratch.y0,
+        ode_config,
+        &mut scratch.rk45_ws,
+        Some(&mut scratch.flat_dense),
+        &mut scratch.y_end,
+    )?;
 
-    let mut deaths_by_age = Vec::with_capacity(n);
-    let mut inf_by_age = Vec::with_capacity(n);
     for (a, &pop_a) in params.population.iter().enumerate() {
         let base = a * SEIRV_COMPARTMENTS_PER_AGE;
-        deaths_by_age.push(y_end[base + 7]);
-        inf_by_age.push((pop_a - y_end[base] - y_end[base + 1]).max(0.0));
+        scratch.deaths_by_age[a] = scratch.y_end[base + 7];
+        scratch.inf_by_age[a] = (pop_a - scratch.y_end[base] - scratch.y_end[base + 1]).max(0.0);
     }
-    let total_deaths = neumaier_sum(&deaths_by_age);
-    let total_infections = neumaier_sum(&inf_by_age);
+    let total_deaths = neumaier_sum(&scratch.deaths_by_age);
+    let total_infections = neumaier_sum(&scratch.inf_by_age);
 
-    let mut psi_t = vec![0.0_f64; expected_dim];
+    scratch.psi_t.fill(0.0);
     let obj_val = match objective {
         AllocationObjective::MinimizeDeaths { .. } => {
             for a in 0..n {
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Dead)] = 1.0;
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Dead)] = 1.0;
             }
             total_deaths
         }
         AllocationObjective::MinimizeYll {
             life_expectancy, ..
         } => {
-            let mut terms = Vec::with_capacity(n);
             for a in 0..n {
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Dead)] = life_expectancy[a];
-                terms.push(life_expectancy[a] * deaths_by_age[a]);
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Dead)] =
+                    life_expectancy[a];
+                scratch.terms_buf[a] = life_expectancy[a] * scratch.deaths_by_age[a];
             }
-            neumaier_sum(&terms)
+            neumaier_sum(&scratch.terms_buf)
         }
         AllocationObjective::MinimizeInfections { .. } => {
             for a in 0..n {
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Susceptible)] = -1.0;
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Vaccinated)] = -1.0;
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Susceptible)] = -1.0;
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Vaccinated)] = -1.0;
             }
             total_infections
         }
@@ -735,67 +827,107 @@ fn evaluate_detailed_with_workspace(
             infection_cost_by_age,
             ..
         } => {
-            let mut terms = Vec::with_capacity(n);
             for a in 0..n {
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Dead)] = vsl_by_age[a];
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Susceptible)] =
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Dead)] =
+                    vsl_by_age[a];
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Susceptible)] =
                     -infection_cost_by_age[a];
-                psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Vaccinated)] =
+                scratch.psi_t[AgeSeirvModel::state_index(a, SeirvCompartment::Vaccinated)] =
                     -infection_cost_by_age[a];
-                terms.push(
-                    vsl_by_age[a] * deaths_by_age[a] + infection_cost_by_age[a] * inf_by_age[a],
-                );
+                scratch.terms_buf[a] = vsl_by_age[a] * scratch.deaths_by_age[a]
+                    + infection_cost_by_age[a] * scratch.inf_by_age[a];
             }
-            neumaier_sum(&terms)
+            neumaier_sum(&scratch.terms_buf)
         }
-        AllocationObjective::MinimizeReff => {
-            return Err(EpidemicError::InvalidParameter {
-                name: "objective",
-                value: 0.0,
-                reason: "MinimizeReff is handled directly without ODE integration",
-            });
-        }
+        AllocationObjective::MinimizeReff => unreachable!(),
     };
 
-    // Integrate linear adjoint system backward from horizon to 0.0 reusing rk45_ws.
-    let adj_sys = AdjointSeirvSystem::new(model, dense);
-    let bwd = solve_rk45_with_workspace(
-        &adj_sys,
-        (horizon, 0.0),
-        &psi_t,
-        None,
-        ode_config,
-        false,
-        rk45_ws,
-    )?;
-    let psi_0 = match bwd.y.last() {
-        Some(p) => p,
-        None => {
-            return Err(EpidemicError::ConvergenceFailure {
-                algorithm: "vaccine_opt::evaluate_detailed (empty adjoint solution)",
-                iterations: 0,
-                residual: f64::NAN,
-            });
-        }
-    };
-
-    let mut gradient = Vec::with_capacity(n);
-    for a in 0..n {
-        let base = a * SEIRV_COMPARTMENTS_PER_AGE;
-        gradient.push(psi_0[base + 1] - psi_0[base]);
-    }
-
-    let s_post: Vec<f64> = (0..n).map(|a| y0[a * SEIRV_COMPARTMENTS_PER_AGE]).collect();
-    let v_post: Vec<f64> = (0..n)
-        .map(|a| y0[a * SEIRV_COMPARTMENTS_PER_AGE + 1])
-        .collect();
-    let post_vaccine_reff = age_seirv_ngm(params, &s_post, &v_post)?.spectral_radius;
-
-    Ok(DetailedEval {
+    Ok(ForwardEval {
         objective: obj_val,
-        gradient,
         total_deaths,
         total_infections,
+        reff_grad: None,
+    })
+}
+
+/// Integrates the linear adjoint ODE backward from `horizon` to `0.0` using the already-stored
+/// `scratch.flat_dense` and `scratch.psi_t`, writing the exact gradient into `grad_out` with
+/// zero heap allocations.
+fn evaluate_adjoint_gradient_into(
+    model: &AgeSeirvModel,
+    horizon: f64,
+    ode_config: &Rk45Config,
+    scratch: &mut VaccineOptScratch,
+    grad_out: &mut [f64],
+) -> Result<()> {
+    let n = model.params.num_groups();
+    let adj_sys = AdjointSeirvSystem {
+        model,
+        forward_dense: &scratch.flat_dense,
+        ut_ct_scaled: &scratch.ut_ct_scaled,
+    };
+    solve_rk45_terminal_with_workspace(
+        &adj_sys,
+        (horizon, 0.0),
+        &scratch.psi_t,
+        ode_config,
+        &mut scratch.rk45_ws,
+        None,
+        &mut scratch.psi_0,
+    )?;
+    for (a, g_slot) in grad_out.iter_mut().enumerate().take(n) {
+        let base = a * SEIRV_COMPARTMENTS_PER_AGE;
+        *g_slot = scratch.psi_0[base + 1] - scratch.psi_0[base];
+    }
+    Ok(())
+}
+
+fn compute_post_vaccine_reff(
+    params: &AgeSeirvParams,
+    y0_base: &[f64],
+    doses: &[f64],
+    scratch: &mut VaccineOptScratch,
+) -> Result<f64> {
+    let n = params.num_groups();
+    for a in 0..n {
+        let base = a * SEIRV_COMPARTMENTS_PER_AGE;
+        let s_a = y0_base[base];
+        let v_a = y0_base[base + 1];
+        let d_clamped = doses[a].clamp(0.0, s_a);
+        scratch.s0_base[a] = s_a - d_clamped;
+        scratch.v0_base[a] = v_a + d_clamped;
+    }
+    Ok(age_seirv_ngm(params, &scratch.s0_base, &scratch.v0_base)?.spectral_radius)
+}
+
+fn evaluate_detailed_with_scratch(
+    model: &AgeSeirvModel,
+    y0_base: &[f64],
+    doses: &[f64],
+    objective: &AllocationObjective,
+    ode_config: &Rk45Config,
+    scratch: &mut VaccineOptScratch,
+) -> Result<DetailedEval> {
+    let n = model.params.num_groups();
+    let fwd = evaluate_forward_with_scratch(model, y0_base, doses, objective, ode_config, scratch)?;
+    if let Some(grad) = fwd.reff_grad {
+        return Ok(DetailedEval {
+            objective: fwd.objective,
+            gradient: grad,
+            total_deaths: 0.0,
+            total_infections: 0.0,
+            post_vaccine_reff: fwd.objective,
+        });
+    }
+    let horizon = objective.horizon().unwrap_or(365.0);
+    let mut gradient = vec![0.0_f64; n];
+    evaluate_adjoint_gradient_into(model, horizon, ode_config, scratch, &mut gradient)?;
+    let post_vaccine_reff = compute_post_vaccine_reff(&model.params, y0_base, doses, scratch)?;
+    Ok(DetailedEval {
+        objective: fwd.objective,
+        gradient,
+        total_deaths: fwd.total_deaths,
+        total_infections: fwd.total_infections,
         post_vaccine_reff,
     })
 }
@@ -808,8 +940,8 @@ fn evaluate_detailed(
     ode_config: &Rk45Config,
 ) -> Result<DetailedEval> {
     let model = AgeSeirvModel::new(params.clone())?;
-    let mut rk45_ws = Rk45Workspace::with_capacity(model.dim());
-    evaluate_detailed_with_workspace(&model, y0_base, doses, objective, ode_config, &mut rk45_ws)
+    let mut scratch = VaccineOptScratch::new(&model);
+    evaluate_detailed_with_scratch(&model, y0_base, doses, objective, ode_config, &mut scratch)
 }
 
 /// Evaluates `objective` and its exact gradient $\nabla_v J(v)$ via continuous adjoint ODE
@@ -929,11 +1061,12 @@ fn compute_kkt_residual(
 
 /// Computes a scale-invariant dimensionless KKT stationarity residual
 /// $\|\Pi_{\mathcal{C}}(v - s \nabla J(v)) - v\|_\infty / B$ with $s = B / \|\nabla J(v)\|_\infty$,
-/// preventing premature termination when objective gradients are very small (e.g. `MinimizeReff`).
-fn compute_scaled_kkt_residual(
+/// reusing preallocated scratch buffers without heap allocations.
+fn compute_scaled_kkt_residual_with_scratch(
     v: &[f64],
     grad: &[f64],
     constraints: &AllocationConstraints,
+    scratch: &mut VaccineOptScratch,
 ) -> Result<f64> {
     let grad_inf = grad.iter().map(|g| g.abs()).fold(0.0_f64, f64::max);
     if grad_inf <= 1e-30 {
@@ -941,13 +1074,18 @@ fn compute_scaled_kkt_residual(
     }
     let budget_scale = constraints.total_budget.max(1.0);
     let step_scale = budget_scale / grad_inf;
-    let trial: Vec<f64> = v
-        .iter()
-        .zip(grad.iter())
-        .map(|(&vi, &gi)| vi - step_scale * gi)
-        .collect();
-    let proj = project_capped_simplex(&trial, &constraints.upper_bounds, constraints.total_budget)?;
-    let max_diff = proj
+    for (slot, (&vi, &gi)) in scratch.kkt_trial.iter_mut().zip(v.iter().zip(grad.iter())) {
+        *slot = vi - step_scale * gi;
+    }
+    project_capped_simplex_into(
+        &scratch.kkt_trial,
+        &constraints.upper_bounds,
+        constraints.total_budget,
+        &mut scratch.proj,
+        &mut scratch.kkt_proj,
+    )?;
+    let max_diff = scratch
+        .kkt_proj
         .iter()
         .zip(v.iter())
         .map(|(&pi, &vi)| (pi - vi).abs())
@@ -989,7 +1127,8 @@ fn build_allocation_result(
 }
 
 /// Runs spectral Barzilai-Borwein projected gradient descent with Armijo backtracking from `v_init`,
-/// reusing a single [`Rk45Workspace`] and `y_cand` scratch buffer across all iterations.
+/// reusing a single [`VaccineOptScratch`] (flat dense trajectory, RK45 workspace, simplex scratch),
+/// deferring adjoint ODE solves until Armijo accepts, and computing NGM `post_vaccine_reff` once at the end.
 fn run_pgd_from_start(
     model: &AgeSeirvModel,
     y0_base: &[f64],
@@ -1000,22 +1139,56 @@ fn run_pgd_from_start(
     ode_config: &Rk45Config,
 ) -> Result<AllocationResult> {
     let n = model.params.num_groups();
-    let mut rk45_ws = Rk45Workspace::with_capacity(model.dim());
+    let mut scratch = VaccineOptScratch::new(model);
     let s0: Vec<f64> = (0..n)
         .map(|a| y0_base[a * SEIRV_COMPARTMENTS_PER_AGE])
         .collect();
-    let mut v =
-        project_capped_simplex(&v_init, &constraints.upper_bounds, constraints.total_budget)?;
-    let mut eval =
-        evaluate_detailed_with_workspace(model, y0_base, &v, objective, ode_config, &mut rk45_ws)?;
+
+    let mut v = vec![0.0_f64; n];
+    let mut v_trial = vec![0.0_f64; n];
+    project_capped_simplex_into(
+        &v_init,
+        &constraints.upper_bounds,
+        constraints.total_budget,
+        &mut scratch.proj,
+        &mut v,
+    )?;
+
+    let init_fwd =
+        evaluate_forward_with_scratch(model, y0_base, &v, objective, ode_config, &mut scratch)?;
+    let mut cur_obj = init_fwd.objective;
+    let mut cur_deaths = init_fwd.total_deaths;
+    let mut cur_infections = init_fwd.total_infections;
+    let mut cur_grad = match init_fwd.reff_grad {
+        Some(g) => g,
+        None => {
+            let mut g = vec![0.0_f64; n];
+            evaluate_adjoint_gradient_into(
+                model,
+                objective.horizon().unwrap_or(365.0),
+                ode_config,
+                &mut scratch,
+                &mut g,
+            )?;
+            g
+        }
+    };
+    let mut new_grad = vec![0.0_f64; n];
     let mut iters = 0_usize;
 
-    let grad_inf = eval
-        .gradient
-        .iter()
-        .map(|g| g.abs())
-        .fold(0.0_f64, f64::max);
+    let grad_inf = cur_grad.iter().map(|g| g.abs()).fold(0.0_f64, f64::max);
     if grad_inf <= 1e-30 {
+        let post_reff = match objective {
+            AllocationObjective::MinimizeReff => cur_obj,
+            _ => compute_post_vaccine_reff(&model.params, y0_base, &v, &mut scratch)?,
+        };
+        let eval = DetailedEval {
+            objective: cur_obj,
+            gradient: cur_grad,
+            total_deaths: cur_deaths,
+            total_infections: cur_infections,
+            post_vaccine_reff: post_reff,
+        };
         return build_allocation_result(v, &s0, eval, constraints, 0);
     }
 
@@ -1023,10 +1196,10 @@ fn run_pgd_from_start(
     let alpha_min = 1e-12 * base_scale;
     let alpha_max = 1e6 * base_scale;
     let mut alpha = 0.25 * base_scale;
-    let mut y_cand = vec![0.0_f64; n];
 
     for iter in 1..=opt_config.max_iter {
-        let kkt_scaled = compute_scaled_kkt_residual(&v, &eval.gradient, constraints)?;
+        let kkt_scaled =
+            compute_scaled_kkt_residual_with_scratch(&v, &cur_grad, constraints, &mut scratch)?;
         if kkt_scaled <= opt_config.kkt_tol {
             break;
         }
@@ -1034,24 +1207,27 @@ fn run_pgd_from_start(
 
         let mut step_alpha = alpha.clamp(alpha_min, alpha_max);
         let mut accepted = false;
-        let mut best_v = v.clone();
-        let mut best_eval_opt: Option<DetailedEval> = None;
+        let mut next_obj = cur_obj;
+        let mut next_deaths = cur_deaths;
+        let mut next_infections = cur_infections;
 
         for _ in 0..opt_config.max_backtracks {
             for a in 0..n {
-                y_cand[a] = v[a] - step_alpha * eval.gradient[a];
+                scratch.y_cand[a] = v[a] - step_alpha * cur_grad[a];
             }
-            let v_trial = project_capped_simplex(
-                &y_cand,
+            project_capped_simplex_into(
+                &scratch.y_cand,
                 &constraints.upper_bounds,
                 constraints.total_budget,
+                &mut scratch.proj,
+                &mut v_trial,
             )?;
 
             let mut dir_dot_g = 0.0_f64;
             let mut step_inf = 0.0_f64;
             for a in 0..n {
                 let d_a = v_trial[a] - v[a];
-                dir_dot_g += eval.gradient[a] * d_a;
+                dir_dot_g += cur_grad[a] * d_a;
                 step_inf = step_inf.max(d_a.abs());
             }
 
@@ -1059,17 +1235,31 @@ fn run_pgd_from_start(
                 break;
             }
 
-            let trial_eval = evaluate_detailed_with_workspace(
+            // Forward-only ODE evaluation during backtracking; defer backward adjoint until accepted!
+            let trial_fwd = evaluate_forward_with_scratch(
                 model,
                 y0_base,
                 &v_trial,
                 objective,
                 ode_config,
-                &mut rk45_ws,
+                &mut scratch,
             )?;
-            if trial_eval.objective <= eval.objective + opt_config.armijo_c1 * dir_dot_g {
-                best_v = v_trial;
-                best_eval_opt = Some(trial_eval);
+            if trial_fwd.objective <= cur_obj + opt_config.armijo_c1 * dir_dot_g {
+                next_obj = trial_fwd.objective;
+                next_deaths = trial_fwd.total_deaths;
+                next_infections = trial_fwd.total_infections;
+                match trial_fwd.reff_grad {
+                    Some(g) => new_grad.copy_from_slice(&g),
+                    None => {
+                        evaluate_adjoint_gradient_into(
+                            model,
+                            objective.horizon().unwrap_or(365.0),
+                            ode_config,
+                            &mut scratch,
+                            &mut new_grad,
+                        )?;
+                    }
+                }
                 accepted = true;
                 break;
             }
@@ -1080,34 +1270,46 @@ fn run_pgd_from_start(
             break;
         }
 
-        if let Some(new_eval) = best_eval_opt {
-            let mut dv_dv = 0.0_f64;
-            let mut dv_dg = 0.0_f64;
-            for a in 0..n {
-                let dv = best_v[a] - v[a];
-                let dg = new_eval.gradient[a] - eval.gradient[a];
-                dv_dv += dv * dv;
-                dv_dg += dv * dg;
-            }
-            if dv_dg > 1e-30 * dv_dv.max(1.0) {
-                alpha = (dv_dv / dv_dg).clamp(alpha_min, alpha_max);
-            } else {
-                alpha = (step_alpha * 1.5).clamp(alpha_min, alpha_max);
-            }
-            let obj_rel_change =
-                (eval.objective - new_eval.objective).abs() / eval.objective.abs().max(1.0);
-            v = best_v;
-            eval = new_eval;
-            if obj_rel_change <= 1e-13
-                && compute_scaled_kkt_residual(&v, &eval.gradient, constraints)?
-                    <= opt_config.kkt_tol
-            {
-                break;
-            }
+        let mut dv_dv = 0.0_f64;
+        let mut dv_dg = 0.0_f64;
+        for a in 0..n {
+            let dv = v_trial[a] - v[a];
+            let dg = new_grad[a] - cur_grad[a];
+            dv_dv += dv * dv;
+            dv_dg += dv * dg;
+        }
+        if dv_dg > 1e-30 * dv_dv.max(1.0) {
+            alpha = (dv_dv / dv_dg).clamp(alpha_min, alpha_max);
+        } else {
+            alpha = (step_alpha * 1.5).clamp(alpha_min, alpha_max);
+        }
+        let obj_rel_change = (cur_obj - next_obj).abs() / cur_obj.abs().max(1.0);
+        v.copy_from_slice(&v_trial);
+        cur_obj = next_obj;
+        cur_deaths = next_deaths;
+        cur_infections = next_infections;
+        std::mem::swap(&mut cur_grad, &mut new_grad);
+
+        if obj_rel_change <= 1e-13
+            && compute_scaled_kkt_residual_with_scratch(&v, &cur_grad, constraints, &mut scratch)?
+                <= opt_config.kkt_tol
+        {
+            break;
         }
     }
 
-    build_allocation_result(v, &s0, eval, constraints, iters)
+    let post_reff = match objective {
+        AllocationObjective::MinimizeReff => cur_obj,
+        _ => compute_post_vaccine_reff(&model.params, y0_base, &v, &mut scratch)?,
+    };
+    let final_eval = DetailedEval {
+        objective: cur_obj,
+        gradient: cur_grad,
+        total_deaths: cur_deaths,
+        total_infections: cur_infections,
+        post_vaccine_reff: post_reff,
+    };
+    build_allocation_result(v, &s0, final_eval, constraints, iters)
 }
 
 /// Solves the constrained age-targeted optimal vaccine allocation problem $\min_{v \in \mathcal{C}} J(v)$,
@@ -1296,9 +1498,14 @@ pub fn compare_allocation_strategies_parallel(
             let mut handles = Vec::with_capacity(4);
             for doses in fixed_doses {
                 handles.push(scope.spawn(move || -> Result<AllocationResult> {
-                    let mut ws = Rk45Workspace::with_capacity(model_ref.dim());
-                    let det = evaluate_detailed_with_workspace(
-                        model_ref, y0_base, &doses, objective, ode_config, &mut ws,
+                    let mut scratch = VaccineOptScratch::new(model_ref);
+                    let det = evaluate_detailed_with_scratch(
+                        model_ref,
+                        y0_base,
+                        &doses,
+                        objective,
+                        ode_config,
+                        &mut scratch,
                     )?;
                     build_allocation_result(doses, s0_ref, det, constraints, 0)
                 }));
@@ -1337,10 +1544,15 @@ pub fn compare_allocation_strategies_parallel(
         })??;
         (r0, r1, r2, r3)
     } else {
-        let mut ws = Rk45Workspace::with_capacity(model.dim());
+        let mut scratch = VaccineOptScratch::new(&model);
         let mut eval_fixed = |doses: Vec<f64>| -> Result<AllocationResult> {
-            let det = evaluate_detailed_with_workspace(
-                &model, y0_base, &doses, objective, ode_config, &mut ws,
+            let det = evaluate_detailed_with_scratch(
+                &model,
+                y0_base,
+                &doses,
+                objective,
+                ode_config,
+                &mut scratch,
             )?;
             build_allocation_result(doses, &s0, det, constraints, 0)
         };
